@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="zh-Hant">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>筆記本 · Notion Notes</title>
+    <meta name="description" content="從 Notion 自動同步的個人筆記，支援重點整理、閃卡複習與全文搜尋。" />
+    <meta name="theme-color" content="#f6f4ef" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#16181c" media="(prefers-color-scheme: dark)" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <meta name="apple-mobile-web-app-title" content="筆記本" />
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <link rel="icon" href="./icon.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="./apple-touch-icon.png" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Noto+Sans+TC:wght@400;500;700&family=Noto+Serif+TC:wght@600;700&family=Inter:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      // 在繪製前套用主題，避免閃爍
+      (function () {
+        var t = localStorage.getItem('theme');
+        if (t) document.documentElement.dataset.theme = t;
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="app" class="layout">
+      <aside id="sidebar" class="sidebar" aria-label="導覽"></aside>
+      <div class="main-wrap">
+        <header id="topbar" class="topbar"></header>
+        <main id="view" class="view" tabindex="-1"></main>
+      </div>
+      <nav id="tabbar" class="tabbar" aria-label="主要分頁"></nav>
+    </div>
+    <div id="sheet-root"></div>
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>

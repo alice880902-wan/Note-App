@@ -1,0 +1,16 @@
+{
+  "name": "note-app",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "把 Notion 筆記變成可在電腦與手機閱讀、複習的 App（自動同步）",
+  "scripts": {
+    "sync": "node scripts/sync-notion.mjs",
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview"
+  },
+  "devDependencies": {
+    "vite": "^8.4.4"
+  }
+}

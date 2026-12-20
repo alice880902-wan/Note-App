@@ -1,0 +1,6 @@
+node_modules/
+dist/
+.env
+# 同步下來的筆記資料只在 CI 產生，不進版本庫
+public/data/
+.sync-cache/

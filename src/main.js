@@ -1,0 +1,715 @@
+import './style.css';
+import { config } from './config.js';
+import { blocks as renderBlocks, esc, icon, rt, setRenderContext } from './render.js';
+import { headings, highlights, plain, walk, isColored } from './lib/extract.js';
+import {
+  BASE, cardState, exportSrs, gradeCard, importSrs, isDue, isNew, loadCards, loadIndex, loadPage,
+  loadSearch, prefs, resetSrs, srsStats,
+} from './store.js';
+
+const $ = (s, el = document) => el.querySelector(s);
+const $$ = (s, el = document) => [...el.querySelectorAll(s)];
+const view = $('#view');
+const SUMMARY_PROP = /結論|重點|摘要|summary|takeaway/i;
+const IMPORTANCE_PROP = /重要/;
+
+let idx = null;
+let cards = [];
+let cleanup = [];
+
+// ---------- 工具 ----------
+const rtf = new Intl.RelativeTimeFormat('zh-TW', { numeric: 'auto' });
+function ago(iso) {
+  if (!iso) return '';
+  const diff = (new Date(iso) - Date.now()) / 1000;
+  const units = [['year', 31536000], ['month', 2592000], ['week', 604800], ['day', 86400], ['hour', 3600], ['minute', 60]];
+  for (const [u, s] of units) if (Math.abs(diff) >= s) return rtf.format(Math.round(diff / s), u);
+  return '剛剛';
+}
+const emojiOf = (o, fb = '📄') => (o?.icon?.emoji ? esc(o.icon.emoji) : o?.icon?.url ? `<img src="${esc(o.icon.url)}" width="20" height="20" alt="" style="vertical-align:-4px;border-radius:4px">` : fb);
+const tag = (o) => `<span class="tag t-${esc(o.color || 'gray')}">${esc(o.name)}</span>`;
+const summaryOf = (p) => Object.entries(p.props || {}).find(([k, v]) => v.type === 'rich_text' && SUMMARY_PROP.test(k))?.[1].value;
+const importanceOf = (p) => Object.entries(p.props || {}).find(([k, v]) => v.type === 'select' && IMPORTANCE_PROP.test(k))?.[1].value;
+const pagesIn = (cid) => idx.pages.filter((p) => p.cid === cid);
+const cardsIn = (pred) => cards.filter(pred);
+const dueCount = (list) => list.filter((c) => isDue(c.id)).length;
+function setTitle(t) { document.title = t ? `${t} · ${config.appName}` : `${config.appName} · Notion Notes`; }
+function toast(msg, action) {
+  $('.toast')?.remove();
+  const el = document.createElement('div');
+  el.className = 'toast';
+  el.innerHTML = `<span>${esc(msg)}</span>${action ? `<button>${esc(action.label)}</button>` : ''}`;
+  if (action) el.querySelector('button').onclick = () => { action.run(); el.remove(); };
+  document.body.appendChild(el);
+  setTimeout(() => el.remove(), 4000);
+}
+
+// ---------- 主題 ----------
+function currentTheme() {
+  const t = document.documentElement.dataset.theme;
+  if (t) return t;
+  return matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+}
+function setTheme(t) {
+  if (t === 'system') { delete document.documentElement.dataset.theme; localStorage.removeItem('theme'); }
+  else { document.documentElement.dataset.theme = t; localStorage.setItem('theme', t); }
+  renderChrome();
+}
+const toggleTheme = () => setTheme(currentTheme() === 'dark' ? 'light' : 'dark');
+function applyFontSize() { document.documentElement.style.fontSize = prefs.get('font', 'md') === 'lg' ? '112.5%' : ''; $('#app').dataset.font = prefs.get('font', 'md'); }
+
+// ---------- 外框：側欄 / 頂欄 / 分頁列 ----------
+function route() {
+  const h = location.hash.replace(/^#/, '') || '/';
+  const [path, qs] = h.split('?');
+  return { path, parts: path.split('/').filter(Boolean), q: new URLSearchParams(qs || '') };
+}
+
+let chromeState = { title: null, back: null };
+function renderChrome(title, back) {
+  if (title === undefined) ({ title, back } = chromeState);
+  chromeState = { title: title ?? null, back: back ?? null };
+  const r = route();
+  const sec = r.parts[0] || '';
+  const st = srsStats(cards);
+  const totalDue = st.due + Math.min(st.fresh, config.newCardsPerSession);
+  const roots = idx?.roots || [];
+
+  $('#sidebar').innerHTML = `
+    <a class="brand" href="#/"><span class="brand-mark">筆</span><span>${esc(roots[0]?.title || config.appName)}<small>Notion 筆記同步</small></span></a>
+    <a class="side-search" href="#/search" id="side-search">${icon('search')}<span>搜尋筆記</span><kbd>/</kbd></a>
+    <a class="nav-item ${sec === '' ? 'active' : ''}" href="#/">${icon('home')}首頁</a>
+    <a class="nav-item ${sec === 'review' ? 'active' : ''}" href="#/review">${icon('cards')}閃卡複習${totalDue ? `<span class="badge">${totalDue}</span>` : ''}</a>
+    <div class="nav-label">分類</div>
+    ${(idx?.collections || []).map((c) => {
+      const active = (sec === 'c' && r.parts[1] === c.id) || (sec === 'p' && idx.pageById.get(r.parts[1])?.cid === c.id);
+      return `<a class="nav-item ${active ? 'active' : ''}" href="#/c/${c.id}"><span class="emoji">${emojiOf(c, '🗂️')}</span>${esc(c.title)}<span class="count">${pagesIn(c.id).length}</span></a>`;
+    }).join('')}
+    <div class="side-foot">
+      <span title="${idx ? new Date(idx.syncedAt).toLocaleString('zh-TW') : ''}">${idx ? `同步於 ${ago(idx.syncedAt)}` : ''}</span>
+      <span style="display:flex;gap:2px">
+        <button class="icon-btn" id="theme-btn" aria-label="切換深淺色">${icon(currentTheme() === 'dark' ? 'sun' : 'moon')}</button>
+        <a class="icon-btn" href="#/settings" aria-label="設定">${icon('gear')}</a>
+      </span>
+    </div>`;
+  $('#theme-btn').onclick = toggleTheme;
+
+  const isTabRoot = ['', 'search', 'review', 'settings'].includes(sec) && r.parts.length <= 1;
+  $('#topbar').innerHTML = `
+    ${!isTabRoot ? `<button class="icon-btn" id="back-btn" aria-label="返回">${icon('back')}</button>` : '<span style="width:36px"></span>'}
+    <div class="topbar-title">${esc(title || (sec === '' ? (roots[0]?.title || config.appName) : ''))}</div>
+    <button class="icon-btn" id="theme-btn-m" aria-label="切換深淺色">${icon(currentTheme() === 'dark' ? 'sun' : 'moon')}</button>`;
+  $('#theme-btn-m').onclick = toggleTheme;
+  const bb = $('#back-btn');
+  if (bb) bb.onclick = () => (back ? (location.hash = back) : history.length > 1 ? history.back() : (location.hash = '#/'));
+
+  const tabs = [['', 'home', '首頁'], ['search', 'search', '搜尋'], ['review', 'cards', '複習'], ['settings', 'gear', '設定']];
+  $('#tabbar').innerHTML = tabs.map(([k, ic, label]) => {
+    const active = sec === k || (k === '' && (sec === 'c' || sec === 'p'));
+    return `<a class="tab ${active ? 'active' : ''}" href="#/${k}">${icon(ic)}<span>${label}</span>${k === 'review' && totalDue ? `<span class="dot">${totalDue > 99 ? '99+' : totalDue}</span>` : ''}</a>`;
+  }).join('');
+}
+
+// ---------- 首頁 ----------
+function homeView() {
+  setTitle('');
+  const st = srsStats(cards);
+  const recent = [...idx.pages].sort((a, b) => b.lastEdited.localeCompare(a.lastEdited)).slice(0, 8);
+  const root = idx.roots[0];
+  const hour = new Date().getHours();
+  const hello = hour < 11 ? '早安' : hour < 18 ? '午安' : '晚安';
+
+  view.innerHTML = `
+  <div class="home">
+    <section class="hero">
+      <div>
+        <div class="eyebrow">${hello} · ${new Date().toLocaleDateString('zh-TW', { month: 'long', day: 'numeric', weekday: 'long' })}</div>
+        <h1 class="h-display">${emojiOf(root, '')} ${esc(root?.title || config.appName)}</h1>
+        <p class="lede">${idx.pages.length} 篇筆記 · ${cards.length} 張閃卡 · 已熟記 ${st.learned} 張</p>
+      </div>
+      <a class="review-cta" href="#/review/all">
+        <span class="big">${st.due + Math.min(st.fresh, config.newCardsPerSession)}</span>
+        <span class="lbl"><b>今日複習</b>${st.due} 張到期 · ${Math.min(st.fresh, config.newCardsPerSession)} 張新卡</span>
+        ${icon('arrow')}
+      </a>
+    </section>
+
+    <div class="section-head"><h2>分類</h2></div>
+    <div class="coll-grid">
+      ${idx.collections.map((c) => {
+        const ps = pagesIn(c.id);
+        const cs = cardsIn((k) => idx.pageById.get(k.pid)?.cid === c.id);
+        const s = srsStats(cs);
+        return `<a class="card coll-card" href="#/c/${c.id}">
+          <span class="emoji">${emojiOf(c, '🗂️')}</span>
+          <h3>${esc(c.title)}</h3>
+          <div class="peek">${esc(ps.slice(0, 4).map((p) => p.title).join('、'))}</div>
+          <div class="meta"><span>${ps.length} 篇</span><span>${cs.length} 張卡</span>${s.due ? `<span style="color:var(--accent);font-weight:600">${s.due} 到期</span>` : ''}${s.fresh ? `<span>${s.fresh} 新卡</span>` : ''}</div>
+        </a>`;
+      }).join('')}
+    </div>
+
+    <div class="section-head"><h2>最近更新</h2><span class="muted" style="font-size:13px">同步於 ${ago(idx.syncedAt)}</span></div>
+    <div class="list">
+      ${recent.map((p) => `<a class="list-row" href="#/p/${p.id}"><span class="emoji">${emojiOf(p)}</span><span class="t">${esc(p.title)}</span><span class="tag">${esc(idx.collById.get(p.cid)?.title || '')}</span><span class="when">${ago(p.lastEdited)}</span></a>`).join('')}
+    </div>
+  </div>`;
+  renderChrome();
+}
+
+// ---------- 分類（資料庫） ----------
+function collectionView(cid) {
+  const c = idx.collById.get(cid);
+  if (!c) return notFound();
+  setTitle(c.title);
+  const ps = pagesIn(cid);
+  const state = prefs.get(`coll:${cid}`, { sort: 'default', filters: {}, q: '' });
+  state.q = '';
+
+  // 可篩選的欄位：實際有被使用的 select / multi_select 選項
+  const groups = c.schema
+    .filter((s) => s.type === 'select' || s.type === 'multi_select' || s.type === 'status')
+    .map((s) => {
+      const used = new Map();
+      ps.forEach((p) => {
+        const v = p.props[s.name]?.value;
+        (Array.isArray(v) ? v : v ? [v] : []).forEach((o) => used.set(o.name, (used.get(o.name) || 0) + 1));
+      });
+      const options = s.options.filter((o) => used.has(o.name)).map((o) => ({ ...o, n: used.get(o.name) }));
+      return { name: s.name, options };
+    })
+    .filter((g) => g.options.length > 1);
+
+  view.innerHTML = `
+    <div class="coll-head">
+      <div class="crumbs"><a href="#/">首頁</a>${icon('chev')}<span>${esc(c.parent || '')}</span></div>
+      <h1 class="h-display">${emojiOf(c, '🗂️')} ${esc(c.title)}</h1>
+      ${c.description ? `<p class="lede">${esc(c.description)}</p>` : ''}
+      <div class="toolbar">
+        <label class="filter-input">${icon('search')}<input id="coll-q" placeholder="在「${esc(c.title)}」中篩選…" autocomplete="off"></label>
+        <select class="select" id="coll-sort" aria-label="排序">
+          <option value="default">Notion 順序</option>
+          <option value="edited">最近更新</option>
+          <option value="title">名稱</option>
+          ${ps.some(importanceOf) ? '<option value="imp">重要度</option>' : ''}
+        </select>
+        ${cardsIn((k) => idx.pageById.get(k.pid)?.cid === cid).length ? `<a class="btn primary" href="#/review/c/${cid}">${icon('cards')}複習此分類</a>` : ''}
+      </div>
+      ${groups.map((g) => `
+        <div class="filter-group">
+          <div class="lbl">${esc(g.name)}</div>
+          <div class="chips" data-g="${esc(g.name)}">
+            <button class="chip" data-v="">全部</button>
+            ${g.options.map((o) => `<button class="chip" data-v="${esc(o.name)}">${esc(o.name)} <span class="muted">${o.n}</span></button>`).join('')}
+          </div>
+        </div>`).join('')}
+    </div>
+    <div class="page-grid" id="grid"></div>`;
+  renderChrome(c.title, '#/');
+
+  const grid = $('#grid');
+  const sortSel = $('#coll-sort');
+  sortSel.value = state.sort;
+  const impRank = { red: 0, orange: 1, yellow: 2, green: 3 };
+
+  function draw() {
+    let list = ps.filter((p) => Object.entries(state.filters).every(([g, v]) => {
+      if (!v) return true;
+      const pv = p.props[g]?.value;
+      return Array.isArray(pv) ? pv.some((o) => o.name === v) : pv?.name === v;
+    }));
+    if (state.q) {
+      const q = state.q.toLowerCase();
+      list = list.filter((p) => [p.title, summaryOf(p) || '', ...(p.toc || [])].join(' ').toLowerCase().includes(q));
+    }
+    if (state.sort === 'edited') list.sort((a, b) => b.lastEdited.localeCompare(a.lastEdited));
+    if (state.sort === 'title') list.sort((a, b) => a.title.localeCompare(b.title, 'zh-Hant'));
+    if (state.sort === 'imp') list.sort((a, b) => (impRank[importanceOf(a)?.color] ?? 9) - (impRank[importanceOf(b)?.color] ?? 9));
+
+    $$('.chips').forEach((row) => $$('.chip', row).forEach((ch) => ch.classList.toggle('on', (state.filters[row.dataset.g] || '') === ch.dataset.v)));
+    grid.innerHTML = list.length ? list.map(pageCard).join('') : '<div class="empty"><div class="big">🔍</div>沒有符合條件的筆記</div>';
+  }
+
+  $$('.chips').forEach((row) => row.addEventListener('click', (e) => {
+    const ch = e.target.closest('.chip');
+    if (!ch) return;
+    state.filters[row.dataset.g] = ch.dataset.v;
+    prefs.set(`coll:${cid}`, state);
+    draw();
+  }));
+  sortSel.onchange = () => { state.sort = sortSel.value; prefs.set(`coll:${cid}`, state); draw(); };
+  $('#coll-q').oninput = (e) => { state.q = e.target.value.trim(); draw(); };
+  draw();
+}
+
+function pageCard(p) {
+  const c = idx.collById.get(p.cid);
+  const summary = summaryOf(p);
+  const imp = importanceOf(p);
+  const tagProps = (c?.schema || []).filter((s) => ['select', 'multi_select', 'status'].includes(s.type) && !IMPORTANCE_PROP.test(s.name));
+  const tags = tagProps.flatMap((s) => { const v = p.props[s.name]?.value; return Array.isArray(v) ? v : v ? [v] : []; }).slice(0, 4);
+  return `<a class="card page-card" href="#/p/${p.id}">
+    <h3>${imp ? `<span class="imp-dot" style="background:var(--c-${esc(imp.color)})" title="${esc(imp.name)}"></span>` : `<span>${emojiOf(p)}</span>`}<span>${esc(p.title)}</span></h3>
+    ${tags.length ? `<div class="tags">${tags.map(tag).join('')}</div>` : ''}
+    ${summary ? `<p class="summary">${esc(summary)}</p>` : p.toc?.length ? `<ul class="toc-peek">${p.toc.slice(0, 4).map((t) => `<li>${esc(t)}</li>`).join('')}</ul>` : ''}
+    <div class="foot">${p.stats?.highlights ? `<span>✦ ${p.stats.highlights} 重點</span>` : ''}${p.stats?.cards ? `<span>▣ ${p.stats.cards} 卡</span>` : ''}<span class="sp">${ago(p.lastEdited)}</span></div>
+  </a>`;
+}
+
+// ---------- 筆記頁 ----------
+async function pageView(pid, tab = 'read') {
+  const p = idx.pageById.get(pid);
+  if (!p) return notFound();
+  const c = idx.collById.get(p.cid);
+  setTitle(p.title);
+  renderChrome(p.title, `#/c/${p.cid}`);
+  view.innerHTML = `<div class="reader no-toc"><article>${'<div class="skeleton" style="width:40%"></div><div class="skeleton" style="height:34px;width:70%"></div>' + '<div class="skeleton"></div>'.repeat(8)}</article></div>`;
+
+  let content;
+  try { content = await loadPage(pid); } catch { return offline(); }
+  if (route().parts[1] !== pid) return; // 已切換頁面
+
+  const toc = headings(content.blocks).filter((h) => h.level <= 2);
+  const hl = highlights(content.blocks);
+  const myCards = cardsIn((k) => k.pid === pid);
+  const usedColors = new Set();
+  walk(content.blocks, (b) => (b.rt || []).forEach((r) => isColored(r) && usedColors.add(r.col)));
+  const legend = Object.entries(config.colorLegend).filter(([k]) => usedColors.has(k));
+  const parent = p.parent && idx.pageById.get(p.parent);
+
+  const props = Object.entries(p.props).map(([k, v]) => {
+    let val;
+    if (v.type === 'select') val = tag(v.value);
+    else if (v.type === 'multi_select') val = `<div class="tags">${v.value.map(tag).join('')}</div>`;
+    else if (v.type === 'checkbox') val = v.value ? '✅' : '—';
+    else if (v.type === 'date') val = esc(new Date(v.value).toLocaleDateString('zh-TW'));
+    else if (v.type === 'url') val = `<a class="lnk" href="${esc(v.value)}" target="_blank" rel="noopener">${esc(v.value)}</a>`;
+    else val = esc(v.value);
+    const isSum = v.type === 'rich_text' && SUMMARY_PROP.test(k);
+    return `<dt>${esc(k)}</dt><dd${isSum ? ' class="conclusion"' : ''}>${val}</dd>`;
+  }).join('');
+
+  const focus = prefs.get('focus', false);
+  view.innerHTML = `
+  <div class="reader ${toc.length > 2 ? '' : 'no-toc'} ${focus ? 'focus-mode' : ''}" id="reader">
+    <article>
+      <div class="crumbs"><a href="#/">首頁</a>${icon('chev')}<a href="#/c/${p.cid}">${esc(c?.title || '')}</a>${parent ? `${icon('chev')}<a href="#/p/${parent.id}">${esc(parent.title)}</a>` : ''}</div>
+      <h1 class="page-title">${p.icon ? `<span class="emoji">${emojiOf(p)}</span>` : ''}${esc(p.title)}</h1>
+      ${props ? `<dl class="prop-table">${props}</dl>` : ''}
+      <div class="page-meta"><span>更新於 ${ago(p.lastEdited)}</span><a href="${esc(p.notion)}" target="_blank" rel="noopener">${icon('ext')}在 Notion 開啟</a></div>
+
+      <div class="reader-bar">
+        <div class="segmented" role="tablist">
+          <button data-tab="read" class="${tab === 'read' ? 'on' : ''}">全文</button>
+          <button data-tab="hl" class="${tab === 'hl' ? 'on' : ''}">重點 <span class="n">${hl.reduce((n, s) => n + s.items.length, 0)}</span></button>
+          <button data-tab="cards" class="${tab === 'cards' ? 'on' : ''}">閃卡 <span class="n">${myCards.length}</span></button>
+        </div>
+        <span class="sp"></span>
+        ${tab === 'read' ? `<label class="switch" title="淡化一般文字，只留粗體與顏色標記"><input type="checkbox" id="focus-sw" ${focus ? 'checked' : ''}>重點模式</label>` : ''}
+      </div>
+      ${legend.length && tab !== 'cards' ? `<div class="legend">${legend.map(([k, v]) => `<span><i class="b-${k}" style="background:var(--c-${k})"></i>${esc(v)}</span>`).join('')}</div>` : ''}
+
+      <div id="tab-body"></div>
+    </article>
+    ${toc.length > 2 ? `<aside class="toc-rail"><div class="toc-title">目錄</div>${tocHtml(toc)}</aside>` : ''}
+  </div>
+  ${toc.length > 2 && tab === 'read' ? `<button class="fab" id="toc-fab" aria-label="目錄">${icon('list')}</button>` : ''}`;
+
+  const body = $('#tab-body');
+  if (tab === 'read') body.innerHTML = `<div class="prose">${renderBlocks(content.blocks)}</div>`;
+  if (tab === 'hl') body.innerHTML = highlightsHtml(hl);
+  if (tab === 'cards') body.innerHTML = cardListHtml(myCards, pid);
+
+  $$('.segmented button').forEach((b) => b.onclick = () => {
+    location.replace(`#/p/${pid}${b.dataset.tab === 'read' ? '' : `/${b.dataset.tab}`}`);
+  });
+  const sw = $('#focus-sw');
+  if (sw) sw.onchange = () => { prefs.set('focus', sw.checked); $('#reader').classList.toggle('focus-mode', sw.checked); };
+  const fab = $('#toc-fab');
+  if (fab) fab.onclick = () => openSheet(`<h3>目錄</h3>${tocHtml(toc)}`);
+
+  // 點目錄/重點跳到對應段落（重點頁會先切回全文）
+  view.addEventListener('click', onAnchorClick);
+  cleanup.push(() => view.removeEventListener('click', onAnchorClick));
+  function onAnchorClick(e) {
+    const a = e.target.closest('a[data-jump]');
+    if (!a) return;
+    e.preventDefault();
+    const id = a.dataset.jump;
+    if (tab !== 'read') { sessionStorage.setItem('jump', id); location.replace(`#/p/${pid}`); return; }
+    jumpTo(id);
+  }
+  const pending = sessionStorage.getItem('jump');
+  if (pending && tab === 'read') { sessionStorage.removeItem('jump'); requestAnimationFrame(() => jumpTo(pending)); }
+  if (tab === 'read' && toc.length > 2) scrollSpy();
+}
+
+function jumpTo(id) {
+  const el = document.getElementById(`b-${id}`);
+  if (!el) return;
+  closeSheet();
+  el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  el.animate([{ backgroundColor: 'var(--accent-soft)' }, { backgroundColor: 'transparent' }], { duration: 1600, easing: 'ease-out' });
+}
+
+const tocHtml = (toc) => `<nav><ul class="toc">${toc.map((h) => `<li><a href="#" data-jump="${h.id}" data-toc="${h.id}" class="l${h.level + 1}">${esc(h.text)}</a></li>`).join('')}</ul></nav>`;
+
+function scrollSpy() {
+  const heads = $$('.prose h2, .prose h3');
+  const links = new Map($$('.toc-rail [data-toc]').map((a) => [a.dataset.toc, a]));
+  const io = new IntersectionObserver((entries) => {
+    const vis = entries.filter((e) => e.isIntersecting).sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top)[0];
+    if (!vis) return;
+    const id = vis.target.id.slice(2);
+    if (!links.has(id)) return;
+    links.forEach((a) => a.classList.remove('active'));
+    links.get(id).classList.add('active');
+  }, { rootMargin: '-80px 0px -70% 0px' });
+  heads.forEach((h) => io.observe(h));
+  cleanup.push(() => io.disconnect());
+}
+
+function highlightsHtml(sections) {
+  if (!sections.length) return '<div class="empty"><div class="big">✦</div>這篇筆記沒有顏色標記或 callout。<br>在 Notion 用顏色標示重點文字，這裡就會自動整理出來。</div>';
+  return `<div class="hl-view">${sections.map((s) => {
+    const items = s.items.map((it) => `
+      <div class="hl-item">
+        <div class="k">${it.label ? esc(it.label) : it.parent ? esc(it.parent) : '<span class="muted">—</span>'}${it.label && it.parent ? `<small>${esc(it.parent)}</small>` : ''}</div>
+        <div class="v">${it.spans.map((sp) => `<span class="hl-chip c-${esc(sp.col)}">${esc(sp.t.replace(/^[\s，、。；：]+|[\s，、。；：]+$/g, ''))}</span>`).join('')}</div>
+      </div>`).join('');
+    const callouts = s.callouts.map((co) => `<div class="hl-callout">${co.icon?.emoji ? esc(co.icon.emoji) : co.type === 'quote' ? '❝' : '💡'}<div>${rt(co.rt)}</div></div>`).join('');
+    const level1 = s.level === 1 && !items && !callouts;
+    return `<section class="${level1 ? 'hl-section lvl1' : 'card hl-section'}">
+      ${s.heading ? `<h3><a href="#" data-jump="${s.id}">${esc(s.heading)}</a><span class="n">${s.items.length || ''}</span></h3>` : ''}
+      ${callouts}<div class="hl-items">${items}</div>
+    </section>`;
+  }).join('')}</div>`;
+}
+
+function cardListHtml(list, pid) {
+  if (!list.length) return '<div class="empty"><div class="big">▣</div>這篇筆記還沒有可產生閃卡的內容。<br>使用 Toggle，或「<b>粗體標籤：</b>內容」的條列格式，就會自動變成閃卡。</div>';
+  const due = dueCount(list);
+  return `
+    <div class="card" style="padding:16px 18px;display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin-bottom:16px">
+      <div style="flex:1;min-width:180px"><b>${list.length} 張閃卡</b><div class="muted" style="font-size:13px">${due} 張待複習 · ${list.filter((c) => (cardState(c.id)?.box || 0) >= 3).length} 張已熟記</div></div>
+      <a class="btn primary" href="#/review/p/${pid}">${icon('cards')}開始複習</a>
+    </div>
+    <div class="prose">${list.map((c) => `
+      <details class="toggle" style="padding:8px 0;border-bottom:1px solid var(--line-soft)">
+        <summary><span>${c.ctx.length ? `<span class="muted" style="font-size:13px">${esc(c.ctx.join(' › '))} › </span>` : ''}<strong>${rt(c.front)}</strong></span></summary>
+        <div class="tg-body">${renderBlocks(c.back)}</div>
+      </details>`).join('')}
+    </div>`;
+}
+
+// ---------- 閃卡複習 ----------
+function reviewHome() {
+  setTitle('閃卡複習');
+  renderChrome('閃卡複習');
+  const st = srsStats(cards);
+  const scopes = idx.collections.map((c) => ({ c, list: cardsIn((k) => idx.pageById.get(k.pid)?.cid === c.id) })).filter((s) => s.list.length);
+  view.innerHTML = `
+    <div class="review">
+      <div class="eyebrow">間隔重複</div>
+      <h1 class="h-display">閃卡複習</h1>
+      <p class="lede">依照記憶曲線安排：答「記得」的卡片會隔越來越久才再出現，忘記的會很快再複習。</p>
+      <div class="stat-row" style="justify-content:flex-start">
+        <div><b>${st.due}</b>到期</div><div><b>${st.fresh}</b>新卡</div><div><b>${st.learned}</b>已熟記</div><div><b>${st.total}</b>總數</div>
+      </div>
+      <div class="scope-list">
+        <a class="card scope" href="#/review/all"><span class="emoji">⚡</span><span><div class="t">今日複習</div><div class="s">所有分類的到期卡 ＋ 最多 ${config.newCardsPerSession} 張新卡</div></span><span class="due"><b>${st.due + Math.min(st.fresh, config.newCardsPerSession)}</b><small>張</small></span></a>
+        ${scopes.map(({ c, list }) => {
+          const s = srsStats(list);
+          return `<a class="card scope" href="#/review/c/${c.id}"><span class="emoji">${emojiOf(c, '🗂️')}</span><span><div class="t">${esc(c.title)}</div><div class="s">${list.length} 張 · 已熟記 ${s.learned}</div></span><span class="due"><b>${s.due + Math.min(s.fresh, config.newCardsPerSession)}</b><small>待複習</small></span></a>`;
+        }).join('')}
+      </div>
+    </div>`;
+}
+
+function reviewSession(scope, id) {
+  let pool; let title;
+  if (scope === 'c') { pool = cardsIn((k) => idx.pageById.get(k.pid)?.cid === id); title = idx.collById.get(id)?.title; }
+  else if (scope === 'p') { pool = cardsIn((k) => k.pid === id); title = idx.pageById.get(id)?.title; }
+  else { pool = cards; title = '今日複習'; }
+  setTitle(`複習 · ${title}`);
+  renderChrome(title, scope === 'p' ? `#/p/${id}/cards` : '#/review');
+
+  const build = (practice) => {
+    if (practice) return shuffle([...pool]);
+    const due = shuffle(pool.filter((c) => !isNew(c.id) && isDue(c.id)));
+    const fresh = pool.filter((c) => isNew(c.id)).slice(0, scope === 'p' ? Infinity : config.newCardsPerSession);
+    return [...due, ...fresh];
+  };
+  let queue = build(false);
+  let total = queue.length;
+  let done = 0;
+  const tally = [0, 0, 0];
+  let flipped = false;
+
+  const draw = () => {
+    if (!queue.length) return finish();
+    const c = queue[0];
+    const p = idx.pageById.get(c.pid);
+    flipped = false;
+    const ctxHtml = `<div class="ctx"><b>${esc(p?.title || '')}</b>${c.ctx.map((x) => ` › ${esc(x)}`).join('')}</div>`;
+    view.innerHTML = `
+      <div class="review">
+        <div class="review-top"><div class="progress"><i style="width:${total ? (done / total) * 100 : 0}%"></i></div><span class="review-count">${done} / ${total}</span>
+          <a class="icon-btn" href="${scope === 'p' ? `#/p/${id}/cards` : '#/review'}" aria-label="結束">${icon('x')}</a></div>
+        <div class="flash" id="flash" role="button" tabindex="0" aria-label="翻面">
+          <div class="flash-inner">
+            <div class="face front">${ctxHtml}<div class="front-text">${rt(c.front)}</div><div class="hint">${isNew(c.id) ? '新卡 · ' : ''}點一下翻面</div></div>
+            <div class="face back">${ctxHtml}<div class="back-title">${rt(c.front)}</div><div class="prose">${renderBlocks(c.back)}</div>
+              <div style="margin-top:auto;padding-top:14px"><a class="muted" style="font-size:12.5px" href="#/p/${c.pid}" data-jump-card="${c.id.split(':')[0]}">在筆記中查看 →</a></div></div>
+          </div>
+        </div>
+        <div class="grade" id="grade" style="visibility:hidden">
+          <button class="again" data-g="0">再一次<small>10 分鐘</small></button>
+          <button class="hard" data-g="1">模糊<small>${nextLabel(c.id, 1)}</small></button>
+          <button class="good" data-g="2">記得<small>${nextLabel(c.id, 2)}</small></button>
+        </div>
+        <div class="kbd-hint">空白鍵翻面 · 1 / 2 / 3 評分</div>
+      </div>`;
+    const flash = $('#flash');
+    flash.onclick = (e) => { if (e.target.closest('a')) return; flip(); };
+    $('#grade').onclick = (e) => { const b = e.target.closest('button'); if (b) grade(+b.dataset.g); };
+    const jl = $('[data-jump-card]');
+    jl.onclick = () => sessionStorage.setItem('jump', jl.dataset.jumpCard);
+  };
+  const flip = () => {
+    flipped = !flipped;
+    $('#flash').classList.toggle('flipped', flipped);
+    if (flipped) $('#grade').style.visibility = 'visible';
+  };
+  const grade = (g) => {
+    if (!flipped) return flip();
+    const c = queue.shift();
+    gradeCard(c.id, g);
+    tally[g]++;
+    if (g === 0) queue.splice(Math.min(queue.length, 4), 0, c); // 稍後再出現一次
+    else done++;
+    if (g === 0) total = Math.max(total, done + queue.length);
+    draw();
+  };
+  const finish = () => {
+    view.innerHTML = `
+      <div class="review"><div class="card done-box">
+        <div class="big">🎉</div>
+        <h2 style="margin:8px 0 0">${total ? '完成這一輪了！' : '目前沒有到期的卡片'}</h2>
+        <p class="muted">${total ? '記憶最好的時機是「快忘記時」，明天再回來吧。' : '可以用「加強練習」隨機複習所有卡片。'}</p>
+        ${total ? `<div class="stat-row"><div><b>${tally[2]}</b>記得</div><div><b>${tally[1]}</b>模糊</div><div><b>${tally[0]}</b>再一次</div></div>` : ''}
+        <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap">
+          ${pool.length ? '<button class="btn" id="practice">加強練習（全部隨機）</button>' : ''}
+          <a class="btn primary" href="${scope === 'p' ? `#/p/${id}` : '#/'}">${scope === 'p' ? '回到筆記' : '回首頁'}</a>
+        </div>
+      </div></div>`;
+    const pr = $('#practice');
+    if (pr) pr.onclick = () => { queue = build(true); total = queue.length; done = 0; tally.fill(0); draw(); };
+    renderChrome(title, '#/review');
+  };
+  const onKey = (e) => {
+    if (!$('#flash')) return;
+    if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); flip(); }
+    if (flipped && ['1', '2', '3'].includes(e.key)) grade(+e.key - 1);
+  };
+  document.addEventListener('keydown', onKey);
+  cleanup.push(() => document.removeEventListener('keydown', onKey));
+  draw();
+}
+
+function nextLabel(id, g) {
+  const box = cardState(id)?.box || 0;
+  const nb = g === 1 ? Math.max(1, box) : Math.min(6, box + 1);
+  const d = [0, 1, 3, 7, 16, 35, 75][nb];
+  return d >= 30 ? `${Math.round(d / 30)} 個月` : `${d} 天`;
+}
+function shuffle(a) { for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; }
+
+// ---------- 搜尋 ----------
+function searchView(q0 = '') {
+  setTitle('搜尋');
+  renderChrome('搜尋');
+  view.innerHTML = `
+    <div class="search-page">
+      <h1 class="sr-only">搜尋</h1>
+      <label class="search-box">${icon('search')}<input id="q" type="search" placeholder="搜尋所有筆記內容…" value="${esc(q0)}" autocomplete="off" enterkeyhint="search"></label>
+      <div class="results" id="results"><p class="muted" style="text-align:center;padding:30px 0">輸入關鍵字，可用空白分隔多個詞</p></div>
+    </div>`;
+  const input = $('#q');
+  const out = $('#results');
+  setTimeout(() => input.focus(), 50);
+  let docs = null;
+  loadSearch().then((d) => { docs = d; if (input.value) run(); }).catch(() => { out.innerHTML = '<p class="muted">無法載入搜尋資料</p>'; });
+
+  let t;
+  input.oninput = () => { clearTimeout(t); t = setTimeout(run, 120); };
+  function run() {
+    const q = input.value.trim();
+    history.replaceState(null, '', `#/search${q ? `?q=${encodeURIComponent(q)}` : ''}`);
+    if (!docs) return;
+    if (!q) { out.innerHTML = ''; return; }
+    const terms = q.toLowerCase().split(/\s+/).filter(Boolean);
+    const res = [];
+    for (const d of docs) {
+      if (!terms.every((tm) => d.lower.includes(tm))) continue;
+      const p = idx.pageById.get(d.id);
+      if (!p) continue;
+      const tl = p.title.toLowerCase();
+      let score = terms.reduce((s, tm) => s + (tl.includes(tm) ? 100 : 0) + Math.min(20, d.lower.split(tm).length - 1), 0);
+      res.push({ d, p, score });
+    }
+    res.sort((a, b) => b.score - a.score);
+    out.innerHTML = res.length
+      ? `<p class="muted" style="font-size:13px;margin:0">找到 ${res.length} 篇</p>` + res.slice(0, 50).map(({ d, p }) => `
+        <a class="card result" href="#/p/${p.id}">
+          <div class="rt">${emojiOf(p)} ${mark(p.title, terms)}<span class="rc">${esc(idx.collById.get(p.cid)?.title || '')}</span></div>
+          ${snippets(d.text, terms).map((s) => `<div class="snip">${s}</div>`).join('')}
+        </a>`).join('')
+      : '<div class="empty"><div class="big">🔍</div>找不到「' + esc(q) + '」</div>';
+  }
+}
+function mark(text, terms) {
+  let h = esc(text);
+  for (const tm of terms) {
+    const re = new RegExp(esc(tm).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi');
+    h = h.replace(re, (m) => `<mark>${m}</mark>`);
+  }
+  return h;
+}
+function snippets(text, terms) {
+  const lines = text.split('\n');
+  const out = [];
+  for (const line of lines) {
+    const l = line.toLowerCase();
+    const tm = terms.find((x) => l.includes(x));
+    if (!tm) continue;
+    const at = l.indexOf(tm);
+    const s = Math.max(0, at - 40);
+    const snip = (s > 0 ? '…' : '') + line.slice(s, at + tm.length + 80) + (at + tm.length + 80 < line.length ? '…' : '');
+    out.push(mark(snip, terms));
+    if (out.length >= 2) break;
+  }
+  return out;
+}
+
+// ---------- 設定 ----------
+function settingsView() {
+  setTitle('設定');
+  renderChrome('設定');
+  const theme = localStorage.getItem('theme') || 'system';
+  const font = prefs.get('font', 'md');
+  const actionsUrl = `https://github.com/${config.repo}/actions/workflows/${config.workflowFile}`;
+  view.innerHTML = `
+    <div class="review">
+      <h1 class="h-display">設定</h1>
+      <div class="section-head" style="margin-top:20px"><h2>外觀</h2></div>
+      <div class="card">
+        <div class="setting-row"><div><div class="t">主題</div><div class="s">跟隨系統或固定深淺色</div></div>
+          <div class="segmented" id="theme-seg">${[['system', '系統'], ['light', '淺色'], ['dark', '深色']].map(([k, l]) => `<button data-v="${k}" class="${theme === k ? 'on' : ''}">${l}</button>`).join('')}</div></div>
+        <div class="setting-row"><div><div class="t">字體大小</div><div class="s">閱讀筆記時的文字大小</div></div>
+          <div class="segmented" id="font-seg">${[['md', '標準'], ['lg', '大']].map(([k, l]) => `<button data-v="${k}" class="${font === k ? 'on' : ''}">${l}</button>`).join('')}</div></div>
+      </div>
+
+      <div class="section-head"><h2>同步</h2></div>
+      <div class="card">
+        <div class="setting-row"><div><div class="t">上次同步</div><div class="s">${new Date(idx.syncedAt).toLocaleString('zh-TW')}（${ago(idx.syncedAt)}）· 每 2 小時自動同步</div></div></div>
+        <div class="setting-row"><div><div class="t">立即同步</div><div class="s">到 GitHub 按「Run workflow」，約 1–3 分鐘後重新整理即可看到更新</div></div>
+          <a class="btn" href="${actionsUrl}" target="_blank" rel="noopener">${icon('refresh')}開啟</a></div>
+        <div class="setting-row"><div><div class="t">重新載入</div><div class="s">取得伺服器上的最新版本</div></div>
+          <button class="btn" id="reload">${icon('refresh')}重新載入</button></div>
+      </div>
+
+      <div class="section-head"><h2>複習進度</h2></div>
+      <div class="card">
+        <div class="setting-row"><div><div class="t">備份 / 還原</div><div class="s">進度存在這台裝置，換裝置時可匯出再匯入</div></div>
+          <span style="display:flex;gap:8px"><button class="btn" id="exp">匯出</button><button class="btn" id="imp">匯入</button></span></div>
+        <div class="setting-row"><div><div class="t">重設進度</div><div class="s">清除所有閃卡的複習紀錄</div></div>
+          <button class="btn ghost" id="reset" style="color:var(--c-red)">重設</button></div>
+      </div>
+      <p class="muted" style="font-size:12.5px;text-align:center;margin-top:28px">在手機瀏覽器選「加入主畫面」，就能像 App 一樣開啟，離線也能看。</p>
+    </div>`;
+  $('#theme-seg').onclick = (e) => { const b = e.target.closest('button'); if (b) { setTheme(b.dataset.v); settingsView(); } };
+  $('#font-seg').onclick = (e) => { const b = e.target.closest('button'); if (b) { prefs.set('font', b.dataset.v); applyFontSize(); settingsView(); } };
+  $('#reload').onclick = () => location.reload();
+  $('#exp').onclick = async () => {
+    const data = exportSrs();
+    try { await navigator.clipboard.writeText(data); toast('已複製到剪貼簿'); } catch { prompt('複製以下內容：', data); }
+  };
+  $('#imp').onclick = () => {
+    const v = prompt('貼上之前匯出的內容：');
+    if (!v) return;
+    try { importSrs(v); toast('已匯入'); renderChrome('設定'); } catch { toast('格式錯誤'); }
+  };
+  $('#reset').onclick = () => { if (confirm('確定要清除所有複習紀錄？')) { resetSrs(); toast('已重設'); renderChrome('設定'); } };
+}
+
+// ---------- Sheet ----------
+function openSheet(html) {
+  closeSheet();
+  $('#sheet-root').innerHTML = `<div class="sheet-backdrop"></div><div class="sheet" role="dialog"><div class="grip"></div>${html}</div>`;
+  $('.sheet-backdrop').onclick = closeSheet;
+  $('.sheet').addEventListener('click', (e) => {
+    const a = e.target.closest('a[data-jump]');
+    if (a) { e.preventDefault(); jumpTo(a.dataset.jump); }
+  });
+}
+function closeSheet() { $('#sheet-root').innerHTML = ''; }
+
+function notFound() {
+  view.innerHTML = '<div class="empty"><div class="big">🗒️</div>找不到這個頁面<br><br><a class="btn" href="#/">回首頁</a></div>';
+  renderChrome();
+}
+function offline() {
+  view.innerHTML = '<div class="empty"><div class="big">📡</div>目前離線，且這篇筆記還沒有快取<br><br><button class="btn" onclick="location.reload()">重試</button></div>';
+}
+
+// ---------- Router ----------
+async function router() {
+  cleanup.forEach((f) => f());
+  cleanup = [];
+  chromeState = { title: null, back: null };
+  closeSheet();
+  const { parts, q } = route();
+  const [a, b, c] = parts;
+  window.scrollTo(0, 0);
+  if (!a) homeView();
+  else if (a === 'c') collectionView(b);
+  else if (a === 'p') await pageView(b, c || 'read');
+  else if (a === 'review' && !b) reviewHome();
+  else if (a === 'review') reviewSession(b, c);
+  else if (a === 'search') searchView(q.get('q') || '');
+  else if (a === 'settings') settingsView();
+  else notFound();
+  view.focus({ preventScroll: true });
+}
+
+async function start() {
+  applyFontSize();
+  try {
+    idx = await loadIndex();
+  } catch (e) {
+    view.innerHTML = `<div class="empty"><div class="big">📭</div><b>還沒有同步資料</b><br>請先執行 <code>npm run sync</code>，或等待 GitHub Actions 完成第一次同步。<br><small class="muted">${esc(e.message)}</small></div>`;
+    renderChrome();
+    return;
+  }
+  setRenderContext({
+    base: BASE,
+    pageTitle: (id) => { const p = idx.pageById.get(id); return p && { title: p.title, emoji: p.icon?.emoji }; },
+  });
+  try { cards = await loadCards(); } catch { cards = []; }
+  window.addEventListener('hashchange', router);
+  await router();
+
+  // 頂欄捲動陰影
+  addEventListener('scroll', () => $('#topbar').classList.toggle('scrolled', scrollY > 4), { passive: true });
+  // 快捷鍵：/ 搜尋
+  addEventListener('keydown', (e) => {
+    if (e.key === '/' && !/input|textarea/i.test(document.activeElement.tagName)) { e.preventDefault(); location.hash = '#/search'; }
+  });
+
+  if ('serviceWorker' in navigator && import.meta.env.PROD) {
+    navigator.serviceWorker.register(`${BASE}sw.js`).catch(() => {});
+  }
+}
+
+start();

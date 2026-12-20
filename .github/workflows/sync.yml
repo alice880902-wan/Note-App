@@ -1,0 +1,70 @@
+name: Sync Notion & Deploy
+
+on:
+  # 每 2 小時自動同步一次（UTC 時間；GitHub 排程可能延遲幾分鐘）
+  schedule:
+    - cron: '17 */2 * * *'
+  # 在 GitHub「Actions」頁面手動按 Run workflow 立即同步
+  workflow_dispatch:
+    inputs:
+      full_sync:
+        description: '完整重新同步（忽略快取）'
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+
+      - name: 從 Notion 同步筆記
+        env:
+          NOTION_TOKEN: ${{ secrets.NOTION_TOKEN }}
+          NOTION_ROOT_IDS: ${{ vars.NOTION_ROOT_IDS }}
+          PREVIOUS_DATA_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/data
+          FULL_SYNC: ${{ inputs.full_sync && '1' || '' }}
+        run: |
+          if [ -z "$NOTION_TOKEN" ]; then
+            echo "::error::尚未設定 NOTION_TOKEN。請到 Settings → Secrets and variables → Actions 新增。"
+            exit 1
+          fi
+          # 每週日第一次排程做完整同步，避免漏掉任何變動
+          if [ "${{ github.event_name }}" = "schedule" ] && [ "$(date -u +%u)" = "7" ] && [ "$(date -u +%H)" -lt 2 ]; then
+            export FULL_SYNC=1
+          fi
+          npm run sync
+
+      - run: npm run build
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
