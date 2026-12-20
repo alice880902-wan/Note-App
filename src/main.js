@@ -76,7 +76,7 @@ function renderChrome(title, back) {
   const roots = idx?.roots || [];
 
   $('#sidebar').innerHTML = `
-    <a class="brand" href="#/"><span class="brand-mark">筆</span><span>${esc(roots[0]?.title || config.appName)}<small>Notion 筆記同步</small></span></a>
+    <a class="brand" href="#/"><img class="brand-mark" src="${BASE}icon.svg" alt="GU" /><span>${esc(roots[0]?.title || config.appName)}<small>Notion 筆記同步</small></span></a>
     <a class="side-search" href="#/search" id="side-search">${icon('search')}<span>搜尋筆記</span><kbd>/</kbd></a>
     <a class="nav-item ${sec === '' ? 'active' : ''}" href="#/">${icon('home')}首頁</a>
     <a class="nav-item ${sec === 'review' ? 'active' : ''}" href="#/review">${icon('cards')}閃卡複習${totalDue ? `<span class="badge">${totalDue}</span>` : ''}</a>
