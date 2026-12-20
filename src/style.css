@@ -194,6 +194,57 @@ svg.i { width: 20px; height: 20px; flex: none; stroke: currentColor; fill: none;
 .nav-item .emoji { width: 20px; text-align: center; font-size: 15px; }
 .nav-item .count { margin-left: auto; font-size: 12px; color: var(--ink-3); font-variant-numeric: tabular-nums; }
 .nav-item .badge { margin-left: auto; font-size: 11.5px; font-weight: 600; padding: 0 7px; border-radius: 99px; background: var(--accent); color: var(--accent-ink); }
+
+/* 可收合分層分類選單 */
+.nav-tree { display: flex; flex-direction: column; gap: 2px; }
+.nav-group-head {
+  display: flex; align-items: center; border-radius: 9px;
+  color: var(--ink-2); transition: background 0.15s, color 0.15s;
+}
+.nav-group-head:hover { background: var(--bg-sunk); color: var(--ink); }
+.nav-group-head.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+.nav-group-head.has-active { color: var(--ink); font-weight: 600; }
+.nav-caret-btn {
+  width: 24px; height: 32px; flex: none;
+  display: grid; place-items: center; color: var(--ink-3);
+  border-radius: 7px;
+}
+.nav-caret-btn:hover { color: var(--ink); }
+.nav-caret { display: grid; place-items: center; transition: transform 0.18s ease; }
+.nav-caret svg.i { width: 14px; height: 14px; }
+.nav-group.open > .nav-group-head .nav-caret,
+.nav-sub.open > .nav-cat-btn .nav-caret { transform: rotate(90deg); }
+.nav-group-link {
+  flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px;
+  padding: 6px 10px 6px 2px; font-size: 14px;
+}
+.nav-group-link .emoji { width: 18px; text-align: center; font-size: 14px; flex: none; }
+.nav-group-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nav-group-link .count, .nav-cat-btn .count { margin-left: auto; font-size: 11.5px; color: var(--ink-3); font-variant-numeric: tabular-nums; flex: none; }
+
+.nav-children { display: none; padding-left: 12px; margin: 1px 0 4px 11px; border-left: 1px solid var(--line); }
+.nav-group.open > .nav-children,
+.nav-sub.open > .nav-children { display: flex; flex-direction: column; gap: 1px; }
+
+.nav-cat-btn {
+  width: 100%; display: flex; align-items: center; gap: 6px;
+  padding: 5px 8px 5px 4px; border-radius: 7px;
+  font-size: 12.5px; font-weight: 600; color: var(--ink-2);
+  text-align: left; transition: background 0.15s, color 0.15s;
+}
+.nav-cat-btn:hover { background: var(--bg-sunk); color: var(--ink); }
+.nav-cat-btn.has-active { color: var(--accent); }
+.nav-cat-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+
+.nav-leaf {
+  display: block; padding: 4px 8px 4px 10px; border-radius: 7px;
+  font-size: 13px; color: var(--ink-2);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  transition: background 0.15s, color 0.15s;
+}
+.nav-leaf:hover { background: var(--bg-sunk); color: var(--ink); }
+.nav-leaf.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+
 .side-foot { margin-top: auto; padding: 14px 8px 0; display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; color: var(--ink-3); }
 
 .icon-btn { width: 36px; height: 36px; display: grid; place-items: center; border-radius: 10px; color: var(--ink-2); transition: background 0.15s, color 0.15s; }

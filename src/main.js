@@ -81,10 +81,9 @@ function renderChrome(title, back) {
     <a class="nav-item ${sec === '' ? 'active' : ''}" href="#/">${icon('home')}首頁</a>
     <a class="nav-item ${sec === 'review' ? 'active' : ''}" href="#/review">${icon('cards')}閃卡複習${totalDue ? `<span class="badge">${totalDue}</span>` : ''}</a>
     <div class="nav-label">分類</div>
-    ${(idx?.collections || []).map((c) => {
-      const active = (sec === 'c' && r.parts[1] === c.id) || (sec === 'p' && idx.pageById.get(r.parts[1])?.cid === c.id);
-      return `<a class="nav-item ${active ? 'active' : ''}" href="#/c/${c.id}"><span class="emoji">${emojiOf(c, '🗂️')}</span>${esc(c.title)}<span class="count">${pagesIn(c.id).length}</span></a>`;
-    }).join('')}
+    <nav class="nav-tree" id="nav-tree" aria-label="筆記分類">
+      ${renderNavTree(sec, r.parts[1])}
+    </nav>
     <div class="side-foot">
       <span title="${idx ? new Date(idx.syncedAt).toLocaleString('zh-TW') : ''}">${idx ? `同步於 ${ago(idx.syncedAt)}` : ''}</span>
       <span style="display:flex;gap:2px">
@@ -93,6 +92,7 @@ function renderChrome(title, back) {
       </span>
     </div>`;
   $('#theme-btn').onclick = toggleTheme;
+  bindNavTree();
 
   const isTabRoot = ['', 'search', 'review', 'settings'].includes(sec) && r.parts.length <= 1;
   $('#topbar').innerHTML = `
@@ -108,6 +108,91 @@ function renderChrome(title, back) {
     const active = sec === k || (k === '' && (sec === 'c' || sec === 'p'));
     return `<a class="tab ${active ? 'active' : ''}" href="#/${k}">${icon(ic)}<span>${label}</span>${k === 'review' && totalDue ? `<span class="dot">${totalDue > 99 ? '99+' : totalDue}</span>` : ''}</a>`;
   }).join('');
+}
+
+const CATEGORY_PROP = /^category$|分類/i;
+function categoryOf(p) {
+  const entry = Object.entries(p.props || {}).find(([k, v]) => CATEGORY_PROP.test(k) && v?.value);
+  if (!entry) return null;
+  const v = entry[1].value;
+  if (Array.isArray(v)) return v[0]?.name || null;
+  return typeof v === 'object' ? v.name : String(v);
+}
+
+function renderNavTree(sec, activeId) {
+  const open = prefs.get('navOpen', {});
+  const curPage = sec === 'p' ? idx?.pageById.get(activeId) : null;
+  const curCid = sec === 'c' ? activeId : curPage?.cid;
+  const curCat = curPage ? (categoryOf(curPage) || '未分類') : null;
+
+  return (idx?.collections || []).map((c) => {
+    const ps = pagesIn(c.id);
+    const isActiveColl = sec === 'c' && activeId === c.id;
+    const isCollOpen = open[`c:${c.id}`] ?? (curCid === c.id);
+
+    // 依 Category 分組
+    const hasCat = ps.some((p) => categoryOf(p));
+    let childrenHtml = '';
+    if (hasCat) {
+      const groups = new Map();
+      for (const p of ps) {
+        const cat = categoryOf(p) || '未分類';
+        if (!groups.has(cat)) groups.set(cat, []);
+        groups.get(cat).push(p);
+      }
+      childrenHtml = [...groups.entries()].map(([cat, list]) => {
+        const key = `cat:${c.id}:${cat}`;
+        const isCatOpen = open[key] ?? (curCid === c.id && curCat === cat);
+        const catActive = curCid === c.id && curCat === cat;
+        return `
+          <div class="nav-sub ${isCatOpen ? 'open' : ''}">
+            <button type="button" class="nav-cat-btn ${catActive ? 'has-active' : ''}" data-toggle="${esc(key)}" aria-expanded="${isCatOpen}">
+              <span class="nav-caret">${icon('chev')}</span>
+              <span class="nav-cat-name" title="${esc(cat)}">${esc(cat)}</span>
+              <span class="count">${list.length}</span>
+            </button>
+            <div class="nav-children">
+              ${list.map((p) => `<a class="nav-leaf ${curPage?.id === p.id ? 'active' : ''}" href="#/p/${p.id}" title="${esc(p.title)}">${esc(p.title)}</a>`).join('')}
+            </div>
+          </div>`;
+      }).join('');
+    } else {
+      childrenHtml = ps.map((p) => `<a class="nav-leaf ${curPage?.id === p.id ? 'active' : ''}" href="#/p/${p.id}" title="${esc(p.title)}">${esc(p.title)}</a>`).join('');
+    }
+
+    return `
+      <div class="nav-group ${isCollOpen ? 'open' : ''}">
+        <div class="nav-group-head ${isActiveColl ? 'active' : curCid === c.id ? 'has-active' : ''}">
+          <button type="button" class="nav-caret-btn" data-toggle="c:${esc(c.id)}" aria-label="展開或收合 ${esc(c.title)}" aria-expanded="${isCollOpen}">
+            <span class="nav-caret">${icon('chev')}</span>
+          </button>
+          <a class="nav-group-link" href="#/c/${c.id}">
+            <span class="emoji">${emojiOf(c, '🗂️')}</span>
+            <span class="nav-group-title">${esc(c.title)}</span>
+            <span class="count">${ps.length}</span>
+          </a>
+        </div>
+        <div class="nav-children">${childrenHtml}</div>
+      </div>`;
+  }).join('');
+}
+
+function bindNavTree() {
+  const tree = $('#nav-tree');
+  if (!tree) return;
+  tree.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-toggle]');
+    if (!btn) return;
+    e.preventDefault();
+    const key = btn.dataset.toggle;
+    const container = btn.closest('.nav-group, .nav-sub');
+    const nowOpen = !container.classList.contains('open');
+    container.classList.toggle('open', nowOpen);
+    btn.setAttribute('aria-expanded', String(nowOpen));
+    const open = prefs.get('navOpen', {});
+    open[key] = nowOpen;
+    prefs.set('navOpen', open);
+  });
 }
 
 // ---------- 首頁 ----------
