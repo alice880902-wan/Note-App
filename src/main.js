@@ -123,42 +123,39 @@ function renderNavTree(sec, activeId) {
   const open = prefs.get('navOpen', {});
   const curPage = sec === 'p' ? idx?.pageById.get(activeId) : null;
   const curCid = sec === 'c' ? activeId : curPage?.cid;
-  const curCat = curPage ? (categoryOf(curPage) || '未分類') : null;
+  const activeCatParam = sec === 'c' ? route().q.get('cat') : null;
+  const curCat = curPage ? (categoryOf(curPage) || '未分類') : activeCatParam;
 
   return (idx?.collections || []).map((c) => {
     const ps = pagesIn(c.id);
-    const isActiveColl = sec === 'c' && activeId === c.id;
+    const isActiveColl = sec === 'c' && activeId === c.id && !activeCatParam;
     const isCollOpen = open[`c:${c.id}`] ?? (curCid === c.id);
 
-    // 依 Category 分組
+    // 依 Category 分組（只到第二層，點擊直接篩選該分類）
     const hasCat = ps.some((p) => categoryOf(p));
-    let childrenHtml = '';
-    if (hasCat) {
-      const groups = new Map();
-      for (const p of ps) {
-        const cat = categoryOf(p) || '未分類';
-        if (!groups.has(cat)) groups.set(cat, []);
-        groups.get(cat).push(p);
-      }
-      childrenHtml = [...groups.entries()].map(([cat, list]) => {
-        const key = `cat:${c.id}:${cat}`;
-        const isCatOpen = open[key] ?? (curCid === c.id && curCat === cat);
-        const catActive = curCid === c.id && curCat === cat;
-        return `
-          <div class="nav-sub ${isCatOpen ? 'open' : ''}">
-            <button type="button" class="nav-cat-btn ${catActive ? 'has-active' : ''}" data-toggle="${esc(key)}" aria-expanded="${isCatOpen}">
-              <span class="nav-caret">${icon('chev')}</span>
-              <span class="nav-cat-name" title="${esc(cat)}">${esc(cat)}</span>
-              <span class="count">${list.length}</span>
-            </button>
-            <div class="nav-children">
-              ${list.map((p) => `<a class="nav-leaf ${curPage?.id === p.id ? 'active' : ''}" href="#/p/${p.id}" title="${esc(p.title)}">${esc(p.title)}</a>`).join('')}
-            </div>
-          </div>`;
-      }).join('');
-    } else {
-      childrenHtml = ps.map((p) => `<a class="nav-leaf ${curPage?.id === p.id ? 'active' : ''}" href="#/p/${p.id}" title="${esc(p.title)}">${esc(p.title)}</a>`).join('');
+    if (!hasCat) {
+      return `
+        <div class="nav-group">
+          <div class="nav-group-head ${isActiveColl ? 'active' : curCid === c.id ? 'has-active' : ''}">
+            <span class="nav-caret-spacer"></span>
+            <a class="nav-group-link" href="#/c/${c.id}">
+              <span class="emoji">${emojiOf(c, '🗂️')}</span>
+              <span class="nav-group-title">${esc(c.title)}</span>
+              <span class="count">${ps.length}</span>
+            </a>
+          </div>
+        </div>`;
     }
+
+    const groups = new Map();
+    for (const p of ps) {
+      const cat = categoryOf(p) || '未分類';
+      groups.set(cat, (groups.get(cat) || 0) + 1);
+    }
+    const childrenHtml = [...groups.entries()].map(([cat, count]) => {
+      const isCatActive = curCid === c.id && curCat === cat;
+      return `<a class="nav-leaf ${isCatActive ? 'active' : ''}" href="#/c/${c.id}?cat=${encodeURIComponent(cat)}" title="${esc(cat)}"><span class="nav-cat-name">${esc(cat)}</span><span class="count">${count}</span></a>`;
+    }).join('');
 
     return `
       <div class="nav-group ${isCollOpen ? 'open' : ''}">
@@ -243,13 +240,17 @@ function homeView() {
 }
 
 // ---------- 分類（資料庫） ----------
-function collectionView(cid) {
+function collectionView(cid, catParam = null) {
   const c = idx.collById.get(cid);
   if (!c) return notFound();
   setTitle(c.title);
   const ps = pagesIn(cid);
   const state = prefs.get(`coll:${cid}`, { sort: 'default', filters: {}, q: '' });
   state.q = '';
+  if (catParam !== null) {
+    const catProp = c.schema.find((s) => CATEGORY_PROP.test(s.name))?.name || 'Category';
+    state.filters = { [catProp]: catParam === '未分類' ? '' : catParam };
+  }
 
   // 可篩選的欄位：實際有被使用的 select / multi_select 選項
   const groups = c.schema
@@ -758,7 +759,7 @@ async function router() {
   const [a, b, c] = parts;
   window.scrollTo(0, 0);
   if (!a) homeView();
-  else if (a === 'c') collectionView(b);
+  else if (a === 'c') collectionView(b, q.get('cat'));
   else if (a === 'p') await pageView(b, c || 'read');
   else if (a === 'review' && !b) reviewHome();
   else if (a === 'review') reviewSession(b, c);
