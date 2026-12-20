@@ -3,9 +3,11 @@ import { config } from './config.js';
 import { blocks as renderBlocks, esc, icon, rt, setRenderContext } from './render.js';
 import { headings, highlights, plain, walk, isColored } from './lib/extract.js';
 import {
-  BASE, cardState, exportSrs, gradeCard, importSrs, isDue, isNew, loadCards, loadIndex, loadPage,
-  loadSearch, prefs, resetSrs, srsStats,
+  BASE, cardState, exportSrs, getAllReads, getAllSrs, getRead, getRecentReads, gradeCard,
+  importSrs, isDue, isNew, loadCards, loadIndex, loadPage, loadSearch, markRead,
+  mergeReadsCloud, mergeSrsCloud, prefs, resetSrs, setCloudHooks, srsStats,
 } from './store.js';
+import { initAuth, pushReadsCloud, pushSrsCloud, signInGoogle, signOutGoogle, subscribeUserSync } from './firebase.js';
 
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
@@ -16,6 +18,8 @@ const IMPORTANCE_PROP = /重要/;
 let idx = null;
 let cards = [];
 let cleanup = [];
+let currentUser = null;
+let unsubSync = null;
 
 // ---------- 工具 ----------
 const rtf = new Intl.RelativeTimeFormat('zh-TW', { numeric: 'auto' });
@@ -231,6 +235,16 @@ function homeView() {
       }).join('')}
     </div>
 
+    ${(() => {
+      const rr = getRecentReads(5).map((x) => ({ ...x, p: idx.pageById.get(x.pid) })).filter((x) => x.p);
+      if (!rr.length) return '';
+      return `
+      <div class="section-head"><h2>最近閱讀</h2>${currentUser ? '<span class="muted" style="font-size:13px">已同步至 Google 帳號</span>' : '<a href="#/settings">登入同步</a>'}</div>
+      <div class="list">
+        ${rr.map(({ p, lastRead, count }) => `<a class="list-row" href="#/p/${p.id}"><span class="emoji">${emojiOf(p)}</span><span class="t">${esc(p.title)}</span><span class="tag">${count} 次</span><span class="when">${ago(new Date(lastRead).toISOString())}</span></a>`).join('')}
+      </div>`;
+    })()}
+
     <div class="section-head"><h2>最近更新</h2><span class="muted" style="font-size:13px">同步於 ${ago(idx.syncedAt)}</span></div>
     <div class="list">
       ${recent.map((p) => `<a class="list-row" href="#/p/${p.id}"><span class="emoji">${emojiOf(p)}</span><span class="t">${esc(p.title)}</span><span class="tag">${esc(idx.collById.get(p.cid)?.title || '')}</span><span class="when">${ago(p.lastEdited)}</span></a>`).join('')}
@@ -398,6 +412,7 @@ async function pageView(pid, tab = 'read') {
   let content;
   try { content = await loadPage(pid); } catch { return offline(); }
   if (route().parts[1] !== pid) return; // 已切換頁面
+  if (tab === 'read') markRead(pid);
 
   const toc = headings(content.blocks).filter((h) => h.level <= 2);
   const hl = highlights(content.blocks);
@@ -732,7 +747,22 @@ function settingsView() {
   view.innerHTML = `
     <div class="review">
       <h1 class="h-display">設定</h1>
-      <div class="section-head" style="margin-top:20px"><h2>外觀</h2></div>
+      <div class="section-head" style="margin-top:20px"><h2>帳號與跨裝置同步</h2></div>
+      <div class="card">
+        ${currentUser ? `
+        <div class="setting-row">
+          <div style="display:flex;align-items:center;gap:12px;min-width:0">
+            ${currentUser.photoURL ? `<img src="${esc(currentUser.photoURL)}" width="38" height="38" alt="" style="border-radius:50%;flex:none">` : ''}
+            <div style="min-width:0"><div class="t" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(currentUser.displayName || '已登入')}</div><div class="s" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(currentUser.email || '')} · 閱讀紀錄與閃卡已即時同步</div></div>
+          </div>
+          <button class="btn" id="signout-btn">登出</button>
+        </div>` : `
+        <div class="setting-row">
+          <div><div class="t">Google 帳號登入</div><div class="s">登入後可跨手機與電腦同步閱讀紀錄與閃卡複習進度</div></div>
+          <button class="btn primary" id="signin-btn">登入 Google</button>
+        </div>`}
+      </div>
+      <div class="section-head"><h2>外觀</h2></div>
       <div class="card">
         <div class="setting-row"><div><div class="t">主題</div><div class="s">跟隨系統或固定深淺色</div></div>
           <div class="segmented" id="theme-seg">${[['system', '系統'], ['light', '淺色'], ['dark', '深色']].map(([k, l]) => `<button data-v="${k}" class="${theme === k ? 'on' : ''}">${l}</button>`).join('')}</div></div>
@@ -758,6 +788,13 @@ function settingsView() {
       </div>
       <p class="muted" style="font-size:12.5px;text-align:center;margin-top:28px">在手機瀏覽器選「加入主畫面」，就能像 App 一樣開啟，離線也能看。</p>
     </div>`;
+  const si = $('#signin-btn');
+  if (si) si.onclick = async () => {
+    try { await signInGoogle(); toast('已登入並開始同步'); }
+    catch (e) { toast(e?.code === 'auth/popup-closed-by-user' ? '已取消登入' : `登入失敗：${e?.message || e}`); }
+  };
+  const so = $('#signout-btn');
+  if (so) so.onclick = async () => { await signOutGoogle(); toast('已登出'); };
   $('#theme-seg').onclick = (e) => { const b = e.target.closest('button'); if (b) { setTheme(b.dataset.v); settingsView(); } };
   $('#font-seg').onclick = (e) => { const b = e.target.closest('button'); if (b) { prefs.set('font', b.dataset.v); applyFontSize(); settingsView(); } };
   $('#reload').onclick = () => location.reload();
@@ -829,6 +866,42 @@ async function start() {
   try { cards = await loadCards(); } catch { cards = []; }
   window.addEventListener('hashchange', router);
   await router();
+
+  initAuth((user) => {
+    currentUser = user;
+    if (unsubSync) { unsubSync(); unsubSync = null; }
+    if (user) {
+      setCloudHooks({
+        onSrsSave: (d) => pushSrsCloud(user.uid, d),
+        onReadsSave: (d) => pushReadsCloud(user.uid, d),
+      });
+      let firstSrs = true;
+      let firstReads = true;
+      unsubSync = subscribeUserSync(user.uid, {
+        onSrs: (remote) => {
+          const changed = remote ? mergeSrsCloud(remote) : false;
+          if (firstSrs) {
+            firstSrs = false;
+            const local = getAllSrs();
+            if (Object.keys(local).length) pushSrsCloud(user.uid, local);
+          }
+          if (changed) renderChrome();
+        },
+        onReads: (remote) => {
+          const changed = remote ? mergeReadsCloud(remote) : false;
+          if (firstReads) {
+            firstReads = false;
+            const local = getAllReads();
+            if (Object.keys(local).length) pushReadsCloud(user.uid, local);
+          }
+          if (changed && !route().parts[0]) homeView();
+        },
+      });
+    } else {
+      setCloudHooks({ onSrsSave: null, onReadsSave: null });
+    }
+    if (route().parts[0] === 'settings') settingsView();
+  });
 
   // 頂欄捲動陰影
   addEventListener('scroll', () => $('#topbar').classList.toggle('scrolled', scrollY > 4), { passive: true });

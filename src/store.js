@@ -45,15 +45,23 @@ export function loadSearch() {
   return searchP;
 }
 
+// ---------- 雲端同步 hook ----------
+let cloudHooks = { onSrsSave: null, onReadsSave: null };
+export function setCloudHooks(h) { cloudHooks = { ...cloudHooks, ...h }; }
+
 // ---------- 間隔重複（Leitner 盒） ----------
 const KEY = 'srs-v1';
 const DAY = 864e5;
 const INTERVALS = [0, 1, 3, 7, 16, 35, 75]; // 盒子 0..6 對應的天數
 
 let srs = (() => { try { return JSON.parse(localStorage.getItem(KEY)) || {}; } catch { return {}; } })();
-const save = () => localStorage.setItem(KEY, JSON.stringify(srs));
+const save = (push = true) => {
+  localStorage.setItem(KEY, JSON.stringify(srs));
+  if (push && cloudHooks.onSrsSave) cloudHooks.onSrsSave(srs);
+};
 
 export const cardState = (id) => srs[id];
+export const getAllSrs = () => srs;
 export const isDue = (id, now = Date.now()) => !srs[id] || srs[id].due <= now;
 export const isNew = (id) => !srs[id];
 
@@ -83,9 +91,59 @@ export function srsStats(cards) {
   return { due, fresh, learned, total: cards.length };
 }
 
+export function mergeSrsCloud(remote) {
+  if (!remote || typeof remote !== 'object') return false;
+  let changed = false;
+  for (const [id, r] of Object.entries(remote)) {
+    const l = srs[id];
+    if (!l || (r.last || 0) > (l.last || 0)) {
+      srs[id] = r;
+      changed = true;
+    }
+  }
+  if (changed) save(false);
+  return changed;
+}
+
 export function resetSrs() { srs = {}; save(); }
 export function exportSrs() { return JSON.stringify(srs); }
 export function importSrs(json) { srs = JSON.parse(json); save(); }
+
+// ---------- 閱讀紀錄 ----------
+const READS_KEY = 'reads-v1';
+let reads = (() => { try { return JSON.parse(localStorage.getItem(READS_KEY)) || {}; } catch { return {}; } })();
+const saveReads = (push = true) => {
+  localStorage.setItem(READS_KEY, JSON.stringify(reads));
+  if (push && cloudHooks.onReadsSave) cloudHooks.onReadsSave(reads);
+};
+
+export const getRead = (pid) => reads[pid] || null;
+export const getAllReads = () => reads;
+export function markRead(pid) {
+  const prev = reads[pid] || { count: 0, lastRead: 0 };
+  reads[pid] = { count: prev.count + 1, lastRead: Date.now() };
+  saveReads();
+  return reads[pid];
+}
+export function getRecentReads(limit = 6) {
+  return Object.entries(reads)
+    .sort((a, b) => (b[1].lastRead || 0) - (a[1].lastRead || 0))
+    .slice(0, limit)
+    .map(([pid, info]) => ({ pid, ...info }));
+}
+export function mergeReadsCloud(remote) {
+  if (!remote || typeof remote !== 'object') return false;
+  let changed = false;
+  for (const [pid, r] of Object.entries(remote)) {
+    const l = reads[pid];
+    if (!l || (r.lastRead || 0) > (l.lastRead || 0)) {
+      reads[pid] = r;
+      changed = true;
+    }
+  }
+  if (changed) saveReads(false);
+  return changed;
+}
 
 // ---------- 偏好設定 ----------
 export const prefs = {
