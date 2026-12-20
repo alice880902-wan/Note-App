@@ -316,13 +316,57 @@ function collectionView(cid, catParam = null) {
     grid.innerHTML = list.length ? list.map(pageCard).join('') : '<div class="empty"><div class="big">🔍</div>沒有符合條件的筆記</div>';
   }
 
-  $$('.chips').forEach((row) => row.addEventListener('click', (e) => {
-    const ch = e.target.closest('.chip');
-    if (!ch) return;
-    state.filters[row.dataset.g] = ch.dataset.v;
-    prefs.set(`coll:${cid}`, state);
-    draw();
-  }));
+  $$('.chips').forEach((row) => {
+    let isDown = false;
+    let dragged = false;
+    let startX = 0;
+    let startScroll = 0;
+
+    row.addEventListener('mousedown', (e) => {
+      if (e.button !== 0) return;
+      isDown = true;
+      dragged = false;
+      startX = e.pageX;
+      startScroll = row.scrollLeft;
+    });
+    const onMove = (e) => {
+      if (!isDown) return;
+      const dx = e.pageX - startX;
+      if (Math.abs(dx) > 4) {
+        dragged = true;
+        row.classList.add('dragging');
+        row.scrollLeft = startScroll - dx;
+      }
+    };
+    const onUp = () => {
+      if (!isDown) return;
+      isDown = false;
+      row.classList.remove('dragging');
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    cleanup.push(() => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    });
+
+    row.addEventListener('wheel', (e) => {
+      if (row.scrollWidth <= row.clientWidth) return;
+      if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+        e.preventDefault();
+        row.scrollLeft += e.deltaY;
+      }
+    }, { passive: false });
+
+    row.addEventListener('click', (e) => {
+      if (dragged) { dragged = false; return; }
+      const ch = e.target.closest('.chip');
+      if (!ch) return;
+      state.filters[row.dataset.g] = ch.dataset.v;
+      prefs.set(`coll:${cid}`, state);
+      draw();
+    });
+  });
   sortSel.onchange = () => { state.sort = sortSel.value; prefs.set(`coll:${cid}`, state); draw(); };
   $('#coll-q').oninput = (e) => { state.q = e.target.value.trim(); draw(); };
   draw();

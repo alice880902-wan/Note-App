@@ -336,8 +336,17 @@ a.card:active { transform: translateY(0); }
 .tag.t-red { background: var(--bg-red); color: var(--c-red); }
 
 /* 篩選 chip */
-.chips { display: flex; gap: 8px; overflow-x: auto; padding: 2px 0 6px; scrollbar-width: none; margin: 0 -2px; }
+.chips { display: flex; gap: 8px; overflow-x: auto; padding: 2px 0 8px; margin: 0 -2px; scrollbar-width: none; }
 .chips::-webkit-scrollbar { display: none; }
+.chips.dragging { cursor: grabbing; user-select: none; }
+.chips.dragging .chip { pointer-events: none; }
+@media (hover: hover) and (pointer: fine) {
+  .chips { cursor: grab; scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
+  .chips::-webkit-scrollbar { display: block; height: 6px; }
+  .chips::-webkit-scrollbar-track { background: transparent; }
+  .chips::-webkit-scrollbar-thumb { background: var(--line); border-radius: 99px; }
+  .chips:hover::-webkit-scrollbar-thumb { background: var(--ink-3); }
+}
 .chip { flex: none; height: 34px; padding: 0 14px; border-radius: 99px; font-size: 13.5px; border: 1px solid var(--line); background: var(--bg-elev); color: var(--ink-2); transition: all 0.15s; white-space: nowrap; }
 .chip:hover { border-color: var(--ink-3); color: var(--ink); }
 .chip.on { background: var(--ink); color: var(--bg); border-color: var(--ink); }
