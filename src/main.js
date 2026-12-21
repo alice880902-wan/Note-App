@@ -83,7 +83,7 @@ function renderChrome(title, back) {
     <a class="brand" href="#/"><img class="brand-mark" src="${BASE}icon.svg" alt="GU" /><span>${esc(roots[0]?.title || config.appName)}<small>Notion 筆記同步</small></span></a>
     <a class="side-search" href="#/search" id="side-search">${icon('search')}<span>搜尋筆記</span><kbd>/</kbd></a>
     <a class="nav-item ${sec === '' ? 'active' : ''}" href="#/">${icon('home')}首頁</a>
-    <a class="nav-item ${sec === 'review' ? 'active' : ''}" href="#/review">${icon('cards')}閃卡複習${totalDue ? `<span class="badge">${totalDue}</span>` : ''}</a>
+    <a class="nav-item ${sec === 'review' ? 'active' : ''}" href="#/review">${icon('cards')}閃卡測驗</a>
     <div class="nav-label">分類</div>
     <nav class="nav-tree" id="nav-tree" aria-label="筆記分類">
       ${renderNavTree(sec, r.parts[1])}
@@ -107,10 +107,10 @@ function renderChrome(title, back) {
   const bb = $('#back-btn');
   if (bb) bb.onclick = () => (back ? (location.hash = back) : history.length > 1 ? history.back() : (location.hash = '#/'));
 
-  const tabs = [['', 'home', '首頁'], ['search', 'search', '搜尋'], ['review', 'cards', '複習'], ['settings', 'gear', '設定']];
+  const tabs = [['', 'home', '首頁'], ['search', 'search', '搜尋'], ['review', 'cards', '測驗'], ['settings', 'gear', '設定']];
   $('#tabbar').innerHTML = tabs.map(([k, ic, label]) => {
     const active = sec === k || (k === '' && (sec === 'c' || sec === 'p'));
-    return `<a class="tab ${active ? 'active' : ''}" href="#/${k}">${icon(ic)}<span>${label}</span>${k === 'review' && totalDue ? `<span class="dot">${totalDue > 99 ? '99+' : totalDue}</span>` : ''}</a>`;
+    return `<a class="tab ${active ? 'active' : ''}" href="#/${k}">${icon(ic)}<span>${label}</span></a>`;
   }).join('');
 }
 
@@ -536,8 +536,8 @@ function cardListHtml(list, pid) {
   const due = dueCount(list);
   return `
     <div class="card" style="padding:16px 18px;display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin-bottom:16px">
-      <div style="flex:1;min-width:180px"><b>${list.length} 張閃卡</b><div class="muted" style="font-size:13px">${due} 張待複習 · ${list.filter((c) => (cardState(c.id)?.box || 0) >= 3).length} 張已熟記</div></div>
-      <a class="btn primary" href="#/review/p/${pid}">${icon('cards')}開始複習</a>
+      <div style="flex:1;min-width:180px"><b>${list.length} 張閃卡</b><div class="muted" style="font-size:13px">已熟記 ${list.filter((c) => (cardState(c.id)?.box || 0) >= 3).length} / ${list.length} 張</div></div>
+      <a class="btn primary" href="#/review/p/${pid}">${icon('cards')}開始測驗</a>
     </div>
     <div class="prose">${list.map((c) => `
       <details class="toggle" style="padding:8px 0;border-bottom:1px solid var(--line-soft)">
@@ -547,27 +547,39 @@ function cardListHtml(list, pid) {
     </div>`;
 }
 
-// ---------- 閃卡複習 ----------
+// ---------- 閃卡測驗 ----------
 function reviewHome() {
-  setTitle('閃卡複習');
-  renderChrome('閃卡複習');
-  const st = srsStats(cards);
-  const scopes = idx.collections.map((c) => ({ c, list: cardsIn((k) => idx.pageById.get(k.pid)?.cid === c.id) })).filter((s) => s.list.length);
+  setTitle('閃卡測驗');
+  renderChrome('閃卡測驗');
+  const groups = idx.collections.map((c) => {
+    const pages = pagesIn(c.id)
+      .map((p) => ({ p, list: cardsIn((k) => k.pid === p.id) }))
+      .filter((x) => x.list.length > 0);
+    return { c, pages };
+  }).filter((g) => g.pages.length > 0);
+
   view.innerHTML = `
     <div class="review">
-      <div class="eyebrow">間隔重複</div>
-      <h1 class="h-display">閃卡複習</h1>
-      <p class="lede">依照記憶曲線安排：答「記得」的卡片會隔越來越久才再出現，忘記的會很快再複習。</p>
-      <div class="stat-row" style="justify-content:flex-start">
-        <div><b>${st.due}</b>到期</div><div><b>${st.fresh}</b>新卡</div><div><b>${st.learned}</b>已熟記</div><div><b>${st.total}</b>總數</div>
-      </div>
-      <div class="scope-list">
-        <a class="card scope" href="#/review/all"><span class="emoji">⚡</span><span><div class="t">今日複習</div><div class="s">所有分類的到期卡 ＋ 最多 ${config.newCardsPerSession} 張新卡</div></span><span class="due"><b>${st.due + Math.min(st.fresh, config.newCardsPerSession)}</b><small>張</small></span></a>
-        ${scopes.map(({ c, list }) => {
-          const s = srsStats(list);
-          return `<a class="card scope" href="#/review/c/${c.id}"><span class="emoji">${emojiOf(c, '🗂️')}</span><span><div class="t">${esc(c.title)}</div><div class="s">${list.length} 張 · 已熟記 ${s.learned}</div></span><span class="due"><b>${s.due + Math.min(s.fresh, config.newCardsPerSession)}</b><small>待複習</small></span></a>`;
-        }).join('')}
-      </div>
+      <div class="eyebrow">自選章節</div>
+      <h1 class="h-display">閃卡測驗</h1>
+      <p class="lede">點選想練習的章節，直接開始隨機閃卡測驗。</p>
+      ${groups.length ? groups.map(({ c, pages }) => `
+        <div class="section-head" style="margin-top:28px">
+          <h2>${emojiOf(c, '🗂️')} ${esc(c.title)}</h2>
+          <a href="#/review/c/${c.id}">全部測驗</a>
+        </div>
+        <div class="scope-list">
+          ${pages.map(({ p, list }) => {
+            const cat = categoryOf(p);
+            const learned = list.filter((k) => (cardState(k.id)?.box || 0) >= 3).length;
+            return `<a class="card scope" href="#/review/p/${p.id}">
+              <span class="emoji">${emojiOf(p)}</span>
+              <span style="min-width:0"><div class="t">${esc(p.title)}</div><div class="s">${cat ? `${esc(cat)} · ` : ''}已熟記 ${learned} / ${list.length}</div></span>
+              <span class="due"><b>${list.length}</b><small>張</small></span>
+            </a>`;
+          }).join('')}
+        </div>`).join('')
+      : '<div class="empty"><div class="big">▣</div>目前還沒有可用的閃卡</div>'}
     </div>`;
 }
 
@@ -575,17 +587,12 @@ function reviewSession(scope, id) {
   let pool; let title;
   if (scope === 'c') { pool = cardsIn((k) => idx.pageById.get(k.pid)?.cid === id); title = idx.collById.get(id)?.title; }
   else if (scope === 'p') { pool = cardsIn((k) => k.pid === id); title = idx.pageById.get(id)?.title; }
-  else { pool = cards; title = '今日複習'; }
-  setTitle(`複習 · ${title}`);
+  else { pool = cards; title = '全部閃卡'; }
+  setTitle(`測驗 · ${title}`);
   renderChrome(title, scope === 'p' ? `#/p/${id}/cards` : '#/review');
 
-  const build = (practice) => {
-    if (practice) return shuffle([...pool]);
-    const due = shuffle(pool.filter((c) => !isNew(c.id) && isDue(c.id)));
-    const fresh = pool.filter((c) => isNew(c.id)).slice(0, scope === 'p' ? Infinity : config.newCardsPerSession);
-    return [...due, ...fresh];
-  };
-  let queue = build(false);
+  const build = () => shuffle([...pool]);
+  let queue = build();
   let total = queue.length;
   let done = 0;
   const tally = [0, 0, 0];
