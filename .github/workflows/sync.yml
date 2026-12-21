@@ -1,9 +1,9 @@
 name: Sync Notion & Deploy
 
 on:
-  # 每 2 小時自動同步一次（UTC 時間；GitHub 排程可能延遲幾分鐘）
+  # 每 2 小時自動同步一次（UTC 時間；GitHub 免費排程尖峰時常延遲 1–3 小時或略過）
   schedule:
-    - cron: '17 */2 * * *'
+    - cron: '37 */2 * * *'
   # 在 GitHub「Actions」頁面手動按 Run workflow 立即同步
   workflow_dispatch:
     inputs:
