@@ -83,7 +83,6 @@ function renderChrome(title, back) {
     <a class="brand" href="#/"><img class="brand-mark" src="${BASE}icon.svg" alt="GU" /><span>${esc(roots[0]?.title || config.appName)}<small>Notion 筆記同步</small></span></a>
     <a class="side-search" href="#/search" id="side-search">${icon('search')}<span>搜尋筆記</span><kbd>/</kbd></a>
     <a class="nav-item ${sec === '' ? 'active' : ''}" href="#/">${icon('home')}首頁</a>
-    <a class="nav-item ${sec === 'review' ? 'active' : ''}" href="#/review">${icon('cards')}閃卡測驗</a>
     <div class="nav-label">分類</div>
     <nav class="nav-tree" id="nav-tree" aria-label="筆記分類">
       ${renderNavTree(sec, r.parts[1])}
@@ -98,7 +97,7 @@ function renderChrome(title, back) {
   $('#theme-btn').onclick = toggleTheme;
   bindNavTree();
 
-  const isTabRoot = ['', 'search', 'review', 'settings'].includes(sec) && r.parts.length <= 1;
+  const isTabRoot = ['', 'search', 'settings'].includes(sec) && r.parts.length <= 1;
   $('#topbar').innerHTML = `
     ${!isTabRoot ? `<button class="icon-btn" id="back-btn" aria-label="返回">${icon('back')}</button>` : '<span style="width:36px"></span>'}
     <div class="topbar-title">${esc(title || (sec === '' ? (roots[0]?.title || config.appName) : ''))}</div>
@@ -107,7 +106,7 @@ function renderChrome(title, back) {
   const bb = $('#back-btn');
   if (bb) bb.onclick = () => (back ? (location.hash = back) : history.length > 1 ? history.back() : (location.hash = '#/'));
 
-  const tabs = [['', 'home', '首頁'], ['search', 'search', '搜尋'], ['review', 'cards', '測驗'], ['settings', 'gear', '設定']];
+  const tabs = [['', 'home', '首頁'], ['search', 'search', '搜尋'], ['settings', 'gear', '設定']];
   $('#tabbar').innerHTML = tabs.map(([k, ic, label]) => {
     const active = sec === k || (k === '' && (sec === 'c' || sec === 'p'));
     return `<a class="tab ${active ? 'active' : ''}" href="#/${k}">${icon(ic)}<span>${label}</span></a>`;
@@ -199,11 +198,14 @@ function bindNavTree() {
 // ---------- 首頁 ----------
 function homeView() {
   setTitle('');
-  const st = srsStats(cards);
+  const totalPages = idx.pages.length;
+  const readCount = idx.pages.filter((p) => getRead(p.id)).length;
+  const pct = totalPages ? Math.round((readCount / totalPages) * 100) : 0;
   const recent = [...idx.pages].sort((a, b) => b.lastEdited.localeCompare(a.lastEdited)).slice(0, 8);
   const root = idx.roots[0];
   const hour = new Date().getHours();
   const hello = hour < 11 ? '早安' : hour < 18 ? '午安' : '晚安';
+  const rr = getRecentReads(6).map((x) => ({ ...x, p: idx.pageById.get(x.pid) })).filter((x) => x.p);
 
   view.innerHTML = `
   <div class="home">
@@ -211,39 +213,38 @@ function homeView() {
       <div>
         <div class="eyebrow">${hello} · ${new Date().toLocaleDateString('zh-TW', { month: 'long', day: 'numeric', weekday: 'long' })}</div>
         <h1 class="h-display">${emojiOf(root, '')} ${esc(root?.title || config.appName)}</h1>
-        <p class="lede">${idx.pages.length} 篇筆記 · ${cards.length} 張閃卡 · 已熟記 ${st.learned} 張</p>
+        <p class="lede">${totalPages} 篇筆記 · 已閱讀 ${readCount} 篇（${pct}%）</p>
       </div>
-      <a class="review-cta" href="#/review/all">
-        <span class="big">${st.due + Math.min(st.fresh, config.newCardsPerSession)}</span>
-        <span class="lbl"><b>今日複習</b>${st.due} 張到期 · ${Math.min(st.fresh, config.newCardsPerSession)} 張新卡</span>
-        ${icon('arrow')}
-      </a>
+      <div class="review-cta" style="cursor:default">
+        <span class="big">${pct}%</span>
+        <span class="lbl" style="flex:1">
+          <b>閱讀進度</b>已讀 ${readCount} / ${totalPages} 篇
+          <span class="read-bar" style="display:block"><i style="width:${pct}%"></i></span>
+        </span>
+      </div>
     </section>
 
     <div class="section-head"><h2>分類</h2></div>
     <div class="coll-grid">
       ${idx.collections.map((c) => {
         const ps = pagesIn(c.id);
-        const cs = cardsIn((k) => idx.pageById.get(k.pid)?.cid === c.id);
-        const s = srsStats(cs);
+        const rCount = ps.filter((p) => getRead(p.id)).length;
+        const cpct = ps.length ? Math.round((rCount / ps.length) * 100) : 0;
         return `<a class="card coll-card" href="#/c/${c.id}">
           <span class="emoji">${emojiOf(c, '🗂️')}</span>
           <h3>${esc(c.title)}</h3>
           <div class="peek">${esc(ps.slice(0, 4).map((p) => p.title).join('、'))}</div>
-          <div class="meta"><span>${ps.length} 篇</span><span>${cs.length} 張卡</span>${s.due ? `<span style="color:var(--accent);font-weight:600">${s.due} 到期</span>` : ''}${s.fresh ? `<span>${s.fresh} 新卡</span>` : ''}</div>
+          <div class="meta"><span>已讀 ${rCount} / ${ps.length} 篇</span><span style="margin-left:auto;font-weight:600;color:var(--accent)">${cpct}%</span></div>
+          <div class="read-bar"><i style="width:${cpct}%"></i></div>
         </a>`;
       }).join('')}
     </div>
 
-    ${(() => {
-      const rr = getRecentReads(5).map((x) => ({ ...x, p: idx.pageById.get(x.pid) })).filter((x) => x.p);
-      if (!rr.length) return '';
-      return `
-      <div class="section-head"><h2>最近閱讀</h2>${currentUser ? '<span class="muted" style="font-size:13px">已同步至 Google 帳號</span>' : '<a href="#/settings">登入同步</a>'}</div>
-      <div class="list">
-        ${rr.map(({ p, lastRead, count }) => `<a class="list-row" href="#/p/${p.id}"><span class="emoji">${emojiOf(p)}</span><span class="t">${esc(p.title)}</span><span class="tag">${count} 次</span><span class="when">${ago(new Date(lastRead).toISOString())}</span></a>`).join('')}
-      </div>`;
-    })()}
+    <div class="section-head"><h2>最近閱讀</h2>${currentUser ? '<span class="muted" style="font-size:13px">已同步至 Google 帳號</span>' : '<a href="#/settings">登入 Google 同步</a>'}</div>
+    ${rr.length ? `
+    <div class="list">
+      ${rr.map(({ p, lastRead, count }) => `<a class="list-row" href="#/p/${p.id}"><span class="emoji">${emojiOf(p)}</span><span class="t">${esc(p.title)}</span><span class="read-badge">已讀 ${count} 次</span><span class="when">${ago(new Date(lastRead).toISOString())}</span></a>`).join('')}
+    </div>` : `<div class="card" style="padding:20px;text-align:center;color:var(--ink-3);font-size:14px">目前還沒有閱讀紀錄，點開任一篇筆記就會自動開始記錄進度。</div>`}
 
     <div class="section-head"><h2>最近更新</h2><span class="muted" style="font-size:13px">同步於 ${ago(idx.syncedAt)}</span></div>
     <div class="list">
@@ -293,7 +294,7 @@ function collectionView(cid, catParam = null) {
           <option value="title">名稱</option>
           ${ps.some(importanceOf) ? '<option value="imp">重要度</option>' : ''}
         </select>
-        ${cardsIn((k) => idx.pageById.get(k.pid)?.cid === cid).length ? `<a class="btn primary" href="#/review/c/${cid}">${icon('cards')}複習此分類</a>` : ''}
+        <span class="read-badge" style="height:36px;padding:0 12px;font-size:13px">已讀 ${ps.filter((p) => getRead(p.id)).length} / ${ps.length} 篇</span>
       </div>
       ${groups.map((g) => `
         <div class="filter-group">
@@ -390,18 +391,20 @@ function pageCard(p) {
   const c = idx.collById.get(p.cid);
   const summary = summaryOf(p);
   const imp = importanceOf(p);
+  const rd = getRead(p.id);
   const tagProps = (c?.schema || []).filter((s) => ['select', 'multi_select', 'status'].includes(s.type) && !IMPORTANCE_PROP.test(s.name));
   const tags = tagProps.flatMap((s) => { const v = p.props[s.name]?.value; return Array.isArray(v) ? v : v ? [v] : []; }).slice(0, 4);
   return `<a class="card page-card" href="#/p/${p.id}">
     <h3>${imp ? `<span class="imp-dot" style="background:var(--c-${esc(imp.color)})" title="${esc(imp.name)}"></span>` : `<span>${emojiOf(p)}</span>`}<span>${esc(p.title)}</span></h3>
     ${tags.length ? `<div class="tags">${tags.map(tag).join('')}</div>` : ''}
     ${summary ? `<p class="summary">${esc(summary)}</p>` : p.toc?.length ? `<ul class="toc-peek">${p.toc.slice(0, 4).map((t) => `<li>${esc(t)}</li>`).join('')}</ul>` : ''}
-    <div class="foot">${p.stats?.highlights ? `<span>✦ ${p.stats.highlights} 重點</span>` : ''}${p.stats?.cards ? `<span>▣ ${p.stats.cards} 卡</span>` : ''}<span class="sp">${ago(p.lastEdited)}</span></div>
+    <div class="foot">${rd ? `<span class="read-badge">✓ 已讀 ${rd.count} 次</span>` : `<span class="read-badge unread">未讀</span>`}${p.stats?.highlights ? `<span>✦ ${p.stats.highlights} 重點</span>` : ''}<span class="sp">${ago(p.lastEdited)}</span></div>
   </a>`;
 }
 
 // ---------- 筆記頁 ----------
 async function pageView(pid, tab = 'read') {
+  if (tab === 'cards') tab = 'read';
   const p = idx.pageById.get(pid);
   if (!p) return notFound();
   const c = idx.collById.get(p.cid);
@@ -412,11 +415,10 @@ async function pageView(pid, tab = 'read') {
   let content;
   try { content = await loadPage(pid); } catch { return offline(); }
   if (route().parts[1] !== pid) return; // 已切換頁面
-  if (tab === 'read') markRead(pid);
+  const readInfo = tab === 'read' ? markRead(pid) : getRead(pid);
 
   const toc = headings(content.blocks).filter((h) => h.level <= 2);
   const hl = highlights(content.blocks);
-  const myCards = cardsIn((k) => k.pid === pid);
   const usedColors = new Set();
   walk(content.blocks, (b) => (b.rt || []).forEach((r) => isColored(r) && usedColors.add(r.col)));
   const legend = Object.entries(config.colorLegend).filter(([k]) => usedColors.has(k));
@@ -441,18 +443,17 @@ async function pageView(pid, tab = 'read') {
       <div class="crumbs"><a href="#/">首頁</a>${icon('chev')}<a href="#/c/${p.cid}">${esc(c?.title || '')}</a>${parent ? `${icon('chev')}<a href="#/p/${parent.id}">${esc(parent.title)}</a>` : ''}</div>
       <h1 class="page-title">${p.icon ? `<span class="emoji">${emojiOf(p)}</span>` : ''}${esc(p.title)}</h1>
       ${props ? `<dl class="prop-table">${props}</dl>` : ''}
-      <div class="page-meta"><span>更新於 ${ago(p.lastEdited)}</span><a href="${esc(p.notion)}" target="_blank" rel="noopener">${icon('ext')}在 Notion 開啟</a></div>
+      <div class="page-meta">${readInfo ? `<span class="read-badge">✓ 已讀 ${readInfo.count} 次</span>` : ''}<span>更新於 ${ago(p.lastEdited)}</span><a href="${esc(p.notion)}" target="_blank" rel="noopener">${icon('ext')}在 Notion 開啟</a></div>
 
       <div class="reader-bar">
         <div class="segmented" role="tablist">
           <button data-tab="read" class="${tab === 'read' ? 'on' : ''}">全文</button>
           <button data-tab="hl" class="${tab === 'hl' ? 'on' : ''}">重點 <span class="n">${hl.reduce((n, s) => n + s.items.length, 0)}</span></button>
-          <button data-tab="cards" class="${tab === 'cards' ? 'on' : ''}">閃卡 <span class="n">${myCards.length}</span></button>
         </div>
         <span class="sp"></span>
         ${tab === 'read' ? `<label class="switch" title="淡化一般文字，只留粗體與顏色標記"><input type="checkbox" id="focus-sw" ${focus ? 'checked' : ''}>重點模式</label>` : ''}
       </div>
-      ${legend.length && tab !== 'cards' ? `<div class="legend">${legend.map(([k, v]) => `<span><i class="b-${k}" style="background:var(--c-${k})"></i>${esc(v)}</span>`).join('')}</div>` : ''}
+      ${legend.length ? `<div class="legend">${legend.map(([k, v]) => `<span><i class="b-${k}" style="background:var(--c-${k})"></i>${esc(v)}</span>`).join('')}</div>` : ''}
 
       <div id="tab-body"></div>
     </article>
@@ -463,7 +464,6 @@ async function pageView(pid, tab = 'read') {
   const body = $('#tab-body');
   if (tab === 'read') body.innerHTML = `<div class="prose">${renderBlocks(content.blocks)}</div>`;
   if (tab === 'hl') body.innerHTML = highlightsHtml(hl);
-  if (tab === 'cards') body.innerHTML = cardListHtml(myCards, pid);
 
   $$('.segmented button').forEach((b) => b.onclick = () => {
     location.replace(`#/p/${pid}${b.dataset.tab === 'read' ? '' : `/${b.dataset.tab}`}`);
@@ -849,8 +849,7 @@ async function router() {
   if (!a) homeView();
   else if (a === 'c') collectionView(b, q.get('cat'));
   else if (a === 'p') await pageView(b, c || 'read');
-  else if (a === 'review' && !b) reviewHome();
-  else if (a === 'review') reviewSession(b, c);
+  else if (a === 'review') { location.replace('#/'); return; }
   else if (a === 'search') searchView(q.get('q') || '');
   else if (a === 'settings') settingsView();
   else notFound();
