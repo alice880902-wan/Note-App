@@ -83,6 +83,7 @@ function renderChrome(title, back) {
     <a class="brand" href="#/"><img class="brand-mark" src="${BASE}icon.svg" alt="GU" /><span>${esc(roots[0]?.title || config.appName)}<small>Notion 筆記同步</small></span></a>
     <a class="side-search" href="#/search" id="side-search">${icon('search')}<span>搜尋筆記</span><kbd>/</kbd></a>
     <a class="nav-item ${sec === '' ? 'active' : ''}" href="#/">${icon('home')}首頁</a>
+    <a class="nav-item ${sec === 'review' ? 'active' : ''}" href="#/review">${icon('cards')}閃卡測驗</a>
     <div class="nav-label">分類</div>
     <nav class="nav-tree" id="nav-tree" aria-label="筆記分類">
       ${renderNavTree(sec, r.parts[1])}
@@ -97,7 +98,7 @@ function renderChrome(title, back) {
   $('#theme-btn').onclick = toggleTheme;
   bindNavTree();
 
-  const isTabRoot = ['', 'search', 'settings'].includes(sec) && r.parts.length <= 1;
+  const isTabRoot = ['', 'search', 'review', 'settings'].includes(sec) && r.parts.length <= 1;
   $('#topbar').innerHTML = `
     ${!isTabRoot ? `<button class="icon-btn" id="back-btn" aria-label="返回">${icon('back')}</button>` : '<span style="width:36px"></span>'}
     <div class="topbar-title">${esc(title || (sec === '' ? (roots[0]?.title || config.appName) : ''))}</div>
@@ -106,7 +107,7 @@ function renderChrome(title, back) {
   const bb = $('#back-btn');
   if (bb) bb.onclick = () => (back ? (location.hash = back) : history.length > 1 ? history.back() : (location.hash = '#/'));
 
-  const tabs = [['', 'home', '首頁'], ['search', 'search', '搜尋'], ['settings', 'gear', '設定']];
+  const tabs = [['', 'home', '首頁'], ['search', 'search', '搜尋'], ['review', 'cards', '測驗'], ['settings', 'gear', '設定']];
   $('#tabbar').innerHTML = tabs.map(([k, ic, label]) => {
     const active = sec === k || (k === '' && (sec === 'c' || sec === 'p'));
     return `<a class="tab ${active ? 'active' : ''}" href="#/${k}">${icon(ic)}<span>${label}</span></a>`;
@@ -404,7 +405,6 @@ function pageCard(p) {
 
 // ---------- 筆記頁 ----------
 async function pageView(pid, tab = 'read') {
-  if (tab === 'cards') tab = 'read';
   const p = idx.pageById.get(pid);
   if (!p) return notFound();
   const c = idx.collById.get(p.cid);
@@ -419,6 +419,7 @@ async function pageView(pid, tab = 'read') {
 
   const toc = headings(content.blocks).filter((h) => h.level <= 2);
   const hl = highlights(content.blocks);
+  const myCards = cardsIn((k) => k.pid === pid);
   const usedColors = new Set();
   walk(content.blocks, (b) => (b.rt || []).forEach((r) => isColored(r) && usedColors.add(r.col)));
   const legend = Object.entries(config.colorLegend).filter(([k]) => usedColors.has(k));
@@ -449,11 +450,12 @@ async function pageView(pid, tab = 'read') {
         <div class="segmented" role="tablist">
           <button data-tab="read" class="${tab === 'read' ? 'on' : ''}">全文</button>
           <button data-tab="hl" class="${tab === 'hl' ? 'on' : ''}">重點 <span class="n">${hl.reduce((n, s) => n + s.items.length, 0)}</span></button>
+          <button data-tab="cards" class="${tab === 'cards' ? 'on' : ''}">閃卡 <span class="n">${myCards.length}</span></button>
         </div>
         <span class="sp"></span>
         ${tab === 'read' ? `<label class="switch" title="淡化一般文字，只留粗體與顏色標記"><input type="checkbox" id="focus-sw" ${focus ? 'checked' : ''}>重點模式</label>` : ''}
       </div>
-      ${legend.length ? `<div class="legend">${legend.map(([k, v]) => `<span><i class="b-${k}" style="background:var(--c-${k})"></i>${esc(v)}</span>`).join('')}</div>` : ''}
+      ${legend.length && tab !== 'cards' ? `<div class="legend">${legend.map(([k, v]) => `<span><i class="b-${k}" style="background:var(--c-${k})"></i>${esc(v)}</span>`).join('')}</div>` : ''}
 
       <div id="tab-body"></div>
     </article>
@@ -464,6 +466,7 @@ async function pageView(pid, tab = 'read') {
   const body = $('#tab-body');
   if (tab === 'read') body.innerHTML = `<div class="prose">${renderBlocks(content.blocks)}</div>`;
   if (tab === 'hl') body.innerHTML = highlightsHtml(hl);
+  if (tab === 'cards') body.innerHTML = cardListHtml(myCards, pid);
 
   $$('.segmented button').forEach((b) => b.onclick = () => {
     location.replace(`#/p/${pid}${b.dataset.tab === 'read' ? '' : `/${b.dataset.tab}`}`);
@@ -849,7 +852,8 @@ async function router() {
   if (!a) homeView();
   else if (a === 'c') collectionView(b, q.get('cat'));
   else if (a === 'p') await pageView(b, c || 'read');
-  else if (a === 'review') { location.replace('#/'); return; }
+  else if (a === 'review' && !b) reviewHome();
+  else if (a === 'review') reviewSession(b, c);
   else if (a === 'search') searchView(q.get('q') || '');
   else if (a === 'settings') settingsView();
   else notFound();
