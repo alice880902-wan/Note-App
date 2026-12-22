@@ -109,40 +109,87 @@ export function resetSrs() { srs = {}; save(); }
 export function exportSrs() { return JSON.stringify(srs); }
 export function importSrs(json) { srs = JSON.parse(json); save(); }
 
-// ---------- 閱讀紀錄 ----------
-const READS_KEY = 'reads-v1';
-let reads = (() => { try { return JSON.parse(localStorage.getItem(READS_KEY)) || {}; } catch { return {}; } })();
+// ---------- 閱讀紀錄（三態：unread / reading / done） ----------
+const READS_KEY = 'reads-v2';
+let reads = (() => {
+  try {
+    const raw = JSON.parse(localStorage.getItem(READS_KEY));
+    if (raw && typeof raw === 'object') return raw;
+    // 相容舊版 reads-v1
+    const old = JSON.parse(localStorage.getItem('reads-v1')) || {};
+    const out = {};
+    for (const [pid, info] of Object.entries(old)) {
+      if (info && (info.status || info.count > 0)) {
+        out[pid] = { status: info.status || 'reading', updatedAt: info.updatedAt || info.lastRead || Date.now() };
+      }
+    }
+    return out;
+  } catch { return {}; }
+})();
+
 const saveReads = (push = true) => {
   localStorage.setItem(READS_KEY, JSON.stringify(reads));
   if (push && cloudHooks.onReadsSave) cloudHooks.onReadsSave(reads);
 };
 
-export const getRead = (pid) => reads[pid] || null;
+export const getRead = (pid) => {
+  const r = reads[pid];
+  if (!r) return null;
+  const status = r.status || (r.count > 0 ? 'reading' : 'unread');
+  return status === 'unread' ? null : { status, updatedAt: r.updatedAt || r.lastRead || 0 };
+};
+
+export const getReadStatus = (pid) => getRead(pid)?.status || 'unread';
 export const getAllReads = () => reads;
-export function markRead(pid) {
-  const prev = reads[pid] || { count: 0, lastRead: 0 };
-  reads[pid] = { count: prev.count + 1, lastRead: Date.now() };
+
+export function setReadStatus(pid, status) {
+  if (!['unread', 'reading', 'done'].includes(status)) return 'unread';
+  reads[pid] = { status, updatedAt: Date.now() };
   saveReads();
-  return reads[pid];
+  return status;
 }
+
+export function readCounts(pages = []) {
+  let done = 0; let reading = 0;
+  for (const p of pages) {
+    const st = getReadStatus(p.id);
+    if (st === 'done') done++;
+    else if (st === 'reading') reading++;
+  }
+  const total = pages.length;
+  const pct = total ? Math.round((done / total) * 100) : 0;
+  const readingPct = total ? Math.round((reading / total) * 100) : 0;
+  return { done, reading, unread: total - done - reading, total, pct, readingPct };
+}
+
 export function getRecentReads(limit = 6) {
   return Object.entries(reads)
-    .sort((a, b) => (b[1].lastRead || 0) - (a[1].lastRead || 0))
-    .slice(0, limit)
-    .map(([pid, info]) => ({ pid, ...info }));
+    .map(([pid, r]) => ({ pid, status: r?.status || (r?.count > 0 ? 'reading' : 'unread'), updatedAt: r?.updatedAt || r?.lastRead || 0 }))
+    .filter((x) => x.status !== 'unread')
+    .sort((a, b) => b.updatedAt - a.updatedAt)
+    .slice(0, limit);
 }
+
 export function mergeReadsCloud(remote) {
   if (!remote || typeof remote !== 'object') return false;
   let changed = false;
   for (const [pid, r] of Object.entries(remote)) {
+    if (!r || typeof r !== 'object') continue;
+    const rt = r.updatedAt || r.lastRead || 0;
     const l = reads[pid];
-    if (!l || (r.lastRead || 0) > (l.lastRead || 0)) {
-      reads[pid] = r;
+    const lt = l ? (l.updatedAt || l.lastRead || 0) : 0;
+    if (!l || rt > lt) {
+      reads[pid] = { status: r.status || (r.count > 0 ? 'reading' : 'unread'), updatedAt: rt };
       changed = true;
     }
   }
   if (changed) saveReads(false);
   return changed;
+}
+
+export function replaceReads(next) {
+  reads = next && typeof next === 'object' ? { ...next } : {};
+  saveReads(false);
 }
 
 // ---------- 偏好設定 ----------
