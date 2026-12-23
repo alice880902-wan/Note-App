@@ -31,55 +31,52 @@ export async function signOutGoogle() {
   return signOut(auth);
 }
 
-/** 監聽雲端閃卡進度與閱讀紀錄 */
-export function subscribeUserSync(uid, { onSrs, onReads }) {
+/** 監聽雲端閃卡進度、閱讀紀錄、錯題紀錄與書籤筆記 */
+export function subscribeUserSync(uid, { onSrs, onReads, onQuiz, onNotes }) {
   const srsRef = doc(db, 'users', uid, 'sync', 'srs');
   const readsRef = doc(db, 'users', uid, 'sync', 'reads');
+  const quizRef = doc(db, 'users', uid, 'sync', 'quiz');
+  const notesRef = doc(db, 'users', uid, 'sync', 'notes');
 
   const unsub1 = onSnapshot(
     srsRef,
-    (snap) => {
-      if (snap.exists()) onSrs(snap.data().items || {});
-      else onSrs(null);
-    },
+    (snap) => onSrs?.(snap.exists() ? snap.data().items || {} : null),
     (err) => reportError('onSnapshot', srsRef.path, err),
   );
   const unsub2 = onSnapshot(
     readsRef,
-    (snap) => {
-      if (snap.exists()) onReads(snap.data().items || {});
-      else onReads(null);
-    },
+    (snap) => onReads?.(snap.exists() ? snap.data().items || {} : null),
     (err) => reportError('onSnapshot', readsRef.path, err),
   );
+  const unsub3 = onSnapshot(
+    quizRef,
+    (snap) => onQuiz?.(snap.exists() ? snap.data().items || {} : null),
+    (err) => reportError('onSnapshot', quizRef.path, err),
+  );
+  const unsub4 = onSnapshot(
+    notesRef,
+    (snap) => onNotes?.(snap.exists() ? snap.data().items || {} : null),
+    (err) => reportError('onSnapshot', notesRef.path, err),
+  );
 
-  return () => { unsub1(); unsub2(); };
+  return () => { unsub1(); unsub2(); unsub3(); unsub4(); };
 }
 
-let srsTimer = null;
-export function pushSrsCloud(uid, items) {
+const timers = {};
+function pushDoc(uid, name, items, delay = 600) {
   if (!uid) return;
-  clearTimeout(srsTimer);
-  srsTimer = setTimeout(async () => {
-    const ref = doc(db, 'users', uid, 'sync', 'srs');
+  clearTimeout(timers[name]);
+  timers[name] = setTimeout(async () => {
+    const ref = doc(db, 'users', uid, 'sync', name);
     try {
       await setDoc(ref, { items, updatedAt: Date.now() }, { merge: true });
     } catch (err) {
       reportError('setDoc', ref.path, err);
     }
-  }, 600);
+  }, delay);
 }
 
-let readsTimer = null;
-export function pushReadsCloud(uid, items) {
-  if (!uid) return;
-  clearTimeout(readsTimer);
-  readsTimer = setTimeout(async () => {
-    const ref = doc(db, 'users', uid, 'sync', 'reads');
-    try {
-      await setDoc(ref, { items, updatedAt: Date.now() }, { merge: true });
-    } catch (err) {
-      reportError('setDoc', ref.path, err);
-    }
-  }, 800);
-}
+export const pushSrsCloud = (uid, items) => pushDoc(uid, 'srs', items, 600);
+export const pushReadsCloud = (uid, items) => pushDoc(uid, 'reads', items, 800);
+export const pushQuizCloud = (uid, items) => pushDoc(uid, 'quiz', items, 700);
+export const pushNotesCloud = (uid, items) => pushDoc(uid, 'notes', items, 700);

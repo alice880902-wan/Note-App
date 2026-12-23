@@ -192,6 +192,173 @@ export function replaceReads(next) {
   saveReads(false);
 }
 
+// ---------- 錯題本 & 測驗紀錄 ----------
+const QUIZ_KEY = 'quiz-v1';
+let quizData = (() => {
+  try {
+    const raw = JSON.parse(localStorage.getItem(QUIZ_KEY));
+    if (raw && typeof raw === 'object') return { stats: raw.stats || {}, mistakes: raw.mistakes || {} };
+  } catch {}
+  return { stats: {}, mistakes: {} };
+})();
+const saveQuiz = (push = true) => {
+  localStorage.setItem(QUIZ_KEY, JSON.stringify(quizData));
+  if (push && cloudHooks.onQuizSave) cloudHooks.onQuizSave(quizData);
+};
+
+export const getAllQuiz = () => quizData;
+export const getQuizStats = (pid) => quizData.stats[pid] || null;
+export const getMistakes = () => Object.values(quizData.mistakes).sort((a, b) => (b.lastAt || 0) - (a.lastAt || 0));
+
+export function recordQuizResult(records = []) {
+  const now = Date.now();
+  for (const r of records) {
+    const q = r.q;
+    if (!q?.id) continue;
+    // 更新每章答題統計
+    if (q.pid) {
+      const s = quizData.stats[q.pid] || { right: 0, total: 0, lastAt: 0 };
+      s.total++;
+      if (r.ok) s.right++;
+      s.lastAt = now;
+      quizData.stats[q.pid] = s;
+    }
+    // 錯題本：答錯加入/累計，答對可移除（或保留到使用者手動清除）
+    if (!r.ok) {
+      const prev = quizData.mistakes[q.id];
+      quizData.mistakes[q.id] = {
+        q,
+        wrongCount: (prev?.wrongCount || 0) + 1,
+        lastAt: now,
+      };
+    } else if (quizData.mistakes[q.id]) {
+      delete quizData.mistakes[q.id];
+    }
+  }
+  saveQuiz();
+}
+
+export function removeMistake(qid) {
+  if (quizData.mistakes[qid]) {
+    delete quizData.mistakes[qid];
+    saveQuiz();
+  }
+}
+
+export function clearMistakes() {
+  quizData.mistakes = {};
+  saveQuiz();
+}
+
+export function mergeQuizCloud(remote) {
+  if (!remote || typeof remote !== 'object') return false;
+  let changed = false;
+  if (remote.stats && typeof remote.stats === 'object') {
+    for (const [pid, r] of Object.entries(remote.stats)) {
+      const l = quizData.stats[pid];
+      if (!l || (r.lastAt || 0) > (l.lastAt || 0)) {
+        quizData.stats[pid] = r;
+        changed = true;
+      }
+    }
+  }
+  if (remote.mistakes && typeof remote.mistakes === 'object') {
+    for (const [qid, r] of Object.entries(remote.mistakes)) {
+      const l = quizData.mistakes[qid];
+      if (!l || (r.lastAt || 0) > (l.lastAt || 0)) {
+        quizData.mistakes[qid] = r;
+        changed = true;
+      }
+    }
+  }
+  if (changed) saveQuiz(false);
+  return changed;
+}
+
+export function replaceQuiz(next) {
+  quizData = next && typeof next === 'object'
+    ? { stats: next.stats || {}, mistakes: next.mistakes || {} }
+    : { stats: {}, mistakes: {} };
+  saveQuiz(false);
+}
+
+// ---------- 個人書籤與臨床筆記 ----------
+const NOTES_KEY = 'notes-v1';
+let notesData = (() => {
+  try {
+    const raw = JSON.parse(localStorage.getItem(NOTES_KEY));
+    if (raw && typeof raw === 'object') return { bookmarks: raw.bookmarks || {}, memos: raw.memos || {} };
+  } catch {}
+  return { bookmarks: {}, memos: {} };
+})();
+const saveNotes = (push = true) => {
+  localStorage.setItem(NOTES_KEY, JSON.stringify(notesData));
+  if (push && cloudHooks.onNotesSave) cloudHooks.onNotesSave(notesData);
+};
+
+export const getAllNotes = () => notesData;
+export const getBookmarks = () => Object.values(notesData.bookmarks).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+export const isBookmarked = (key) => !!notesData.bookmarks[key];
+export const getMemo = (pid) => notesData.memos[pid]?.text || '';
+
+export function toggleBookmark({ pid, pageTitle, blockId = '', label = '' }) {
+  const key = blockId ? `${pid}:${blockId}` : pid;
+  if (notesData.bookmarks[key]) {
+    delete notesData.bookmarks[key];
+    saveNotes();
+    return false;
+  }
+  notesData.bookmarks[key] = { key, pid, pageTitle, blockId, label: label || pageTitle, createdAt: Date.now() };
+  saveNotes();
+  return true;
+}
+
+export function removeBookmark(key) {
+  if (notesData.bookmarks[key]) {
+    delete notesData.bookmarks[key];
+    saveNotes();
+  }
+}
+
+export function setMemo(pid, text) {
+  const clean = String(text || '').trim();
+  if (!clean) delete notesData.memos[pid];
+  else notesData.memos[pid] = { pid, text: clean, updatedAt: Date.now() };
+  saveNotes();
+}
+
+export function mergeNotesCloud(remote) {
+  if (!remote || typeof remote !== 'object') return false;
+  let changed = false;
+  if (remote.bookmarks && typeof remote.bookmarks === 'object') {
+    for (const [k, r] of Object.entries(remote.bookmarks)) {
+      const l = notesData.bookmarks[k];
+      if (!l || (r.createdAt || 0) > (l.createdAt || 0)) {
+        notesData.bookmarks[k] = r;
+        changed = true;
+      }
+    }
+  }
+  if (remote.memos && typeof remote.memos === 'object') {
+    for (const [pid, r] of Object.entries(remote.memos)) {
+      const l = notesData.memos[pid];
+      if (!l || (r.updatedAt || 0) > (l.updatedAt || 0)) {
+        notesData.memos[pid] = r;
+        changed = true;
+      }
+    }
+  }
+  if (changed) saveNotes(false);
+  return changed;
+}
+
+export function replaceNotes(next) {
+  notesData = next && typeof next === 'object'
+    ? { bookmarks: next.bookmarks || {}, memos: next.memos || {} }
+    : { bookmarks: {}, memos: {} };
+  saveNotes(false);
+}
+
 // ---------- 偏好設定 ----------
 export const prefs = {
   get(k, d) { try { const v = localStorage.getItem(`pref:${k}`); return v == null ? d : JSON.parse(v); } catch { return d; } },

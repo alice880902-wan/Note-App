@@ -3,12 +3,17 @@ import { config } from './config.js';
 import { blocks as renderBlocks, esc, icon, rt, setRenderContext } from './render.js';
 import { headings, highlights, plain, walk, isColored } from './lib/extract.js';
 import {
-  BASE, cardState, exportSrs, getAllReads, getAllSrs, getRead, getReadStatus, getRecentReads,
-  gradeCard, importSrs, isDue, isNew, loadCards, loadIndex, loadPage, loadSearch,
-  mergeReadsCloud, mergeSrsCloud, prefs, readCounts, replaceReads, resetSrs,
-  setCloudHooks, setReadStatus, srsStats,
+  BASE, cardState, clearMistakes, exportSrs, getAllNotes, getAllQuiz, getAllReads, getAllSrs,
+  getBookmarks, getMemo, getMistakes, getQuizStats, getRead, getReadStatus, getRecentReads,
+  gradeCard, importSrs, isBookmarked, isDue, isNew, loadCards, loadIndex, loadPage, loadSearch,
+  mergeNotesCloud, mergeQuizCloud, mergeReadsCloud, mergeSrsCloud, prefs, readCounts,
+  recordQuizResult, removeBookmark, removeMistake, replaceNotes, replaceQuiz, replaceReads,
+  resetSrs, setCloudHooks, setMemo, setReadStatus, srsStats, toggleBookmark,
 } from './store.js';
-import { initAuth, pushReadsCloud, pushSrsCloud, signInGoogle, signOutGoogle, subscribeUserSync } from './firebase.js';
+import {
+  initAuth, pushNotesCloud, pushQuizCloud, pushReadsCloud, pushSrsCloud,
+  signInGoogle, signOutGoogle, subscribeUserSync,
+} from './firebase.js';
 import { buildQuiz } from './lib/quiz.js';
 
 const $ = (s, el = document) => el.querySelector(s);
@@ -77,45 +82,69 @@ function route() {
   return { path, parts: path.split('/').filter(Boolean), q: new URLSearchParams(qs || '') };
 }
 
+function sidebarNavHtml(sec, activeId, forDrawer = false) {
+  const roots = idx?.roots || [];
+  const mc = getMistakes().length;
+  const bc = getBookmarks().length;
+  return `
+    ${forDrawer ? `<div class="drawer-head"><a class="brand" style="padding:0" href="#/"><img class="brand-mark" src="${BASE}icon.svg" alt="GU" /><span>${esc(roots[0]?.title || config.appName)}<small>Notion 筆記同步</small></span></a><button class="icon-btn" id="drawer-close" aria-label="關閉選單">${icon('x')}</button></div>` : `<a class="brand" href="#/"><img class="brand-mark" src="${BASE}icon.svg" alt="GU" /><span>${esc(roots[0]?.title || config.appName)}<small>Notion 筆記同步</small></span></a>`}
+    <a class="side-search" href="#/search" ${forDrawer ? '' : 'id="side-search"'}>${icon('search')}<span>搜尋筆記</span>${forDrawer ? '' : '<kbd>/</kbd>'}</a>
+    <a class="nav-item ${sec === '' ? 'active' : ''}" href="#/">${icon('home')}首頁</a>
+    <a class="nav-item ${sec === 'quiz' ? 'active' : ''}" href="#/quiz">${icon('quiz')}混合出題</a>
+    <a class="nav-item ${sec === 'mistakes' ? 'active' : ''}" href="#/mistakes">${icon('alert')}錯題本${mc ? `<span class="count">${mc}</span>` : ''}</a>
+    <a class="nav-item ${sec === 'bookmarks' ? 'active' : ''}" href="#/bookmarks">${icon('bookmark')}書籤與筆記${bc ? `<span class="count">${bc}</span>` : ''}</a>
+    <a class="nav-item ${sec === 'review' ? 'active' : ''}" href="#/review">${icon('cards')}閃卡測驗</a>
+    <div class="nav-label">分類</div>
+    <nav class="nav-tree" ${forDrawer ? 'id="nav-tree-m"' : 'id="nav-tree"'} aria-label="筆記分類">
+      ${renderNavTree(sec, activeId)}
+    </nav>
+    <div class="side-foot">
+      <span title="${idx ? new Date(idx.syncedAt).toLocaleString('zh-TW') : ''}">${idx ? `同步於 ${ago(idx.syncedAt)}` : ''}</span>
+      <span style="display:flex;gap:2px">
+        <button class="icon-btn" ${forDrawer ? 'id="theme-btn-d"' : 'id="theme-btn"'} aria-label="切換深淺色">${icon(currentTheme() === 'dark' ? 'sun' : 'moon')}</button>
+        <a class="icon-btn" href="#/settings" aria-label="設定">${icon('gear')}</a>
+      </span>
+    </div>`;
+}
+
+function openDrawer() {
+  const r = route();
+  const sec = r.parts[0] || '';
+  closeSheet();
+  $('#sheet-root').innerHTML = `<div class="drawer-backdrop"></div><div class="drawer" role="dialog" aria-label="分類選單">${sidebarNavHtml(sec, r.parts[1], true)}</div>`;
+  $('.drawer-backdrop').onclick = closeSheet;
+  $('#drawer-close').onclick = closeSheet;
+  $('#theme-btn-d').onclick = () => { toggleTheme(); openDrawer(); };
+  bindNavTree($('#nav-tree-m'));
+  $('.drawer').addEventListener('click', (e) => {
+    if (e.target.closest('a[href]')) closeSheet();
+  });
+}
+
 let chromeState = { title: null, back: null };
 function renderChrome(title, back) {
   if (title === undefined) ({ title, back } = chromeState);
   chromeState = { title: title ?? null, back: back ?? null };
   const r = route();
   const sec = r.parts[0] || '';
-  const st = srsStats(cards);
-  const totalDue = st.due + Math.min(st.fresh, config.newCardsPerSession);
   const roots = idx?.roots || [];
 
-  $('#sidebar').innerHTML = `
-    <a class="brand" href="#/"><img class="brand-mark" src="${BASE}icon.svg" alt="GU" /><span>${esc(roots[0]?.title || config.appName)}<small>Notion 筆記同步</small></span></a>
-    <a class="side-search" href="#/search" id="side-search">${icon('search')}<span>搜尋筆記</span><kbd>/</kbd></a>
-    <a class="nav-item ${sec === '' ? 'active' : ''}" href="#/">${icon('home')}首頁</a>
-    <a class="nav-item ${sec === 'review' ? 'active' : ''}" href="#/review">${icon('cards')}閃卡測驗</a>
-    <div class="nav-label">分類</div>
-    <nav class="nav-tree" id="nav-tree" aria-label="筆記分類">
-      ${renderNavTree(sec, r.parts[1])}
-    </nav>
-    <div class="side-foot">
-      <span title="${idx ? new Date(idx.syncedAt).toLocaleString('zh-TW') : ''}">${idx ? `同步於 ${ago(idx.syncedAt)}` : ''}</span>
-      <span style="display:flex;gap:2px">
-        <button class="icon-btn" id="theme-btn" aria-label="切換深淺色">${icon(currentTheme() === 'dark' ? 'sun' : 'moon')}</button>
-        <a class="icon-btn" href="#/settings" aria-label="設定">${icon('gear')}</a>
-      </span>
-    </div>`;
+  $('#sidebar').innerHTML = sidebarNavHtml(sec, r.parts[1], false);
   $('#theme-btn').onclick = toggleTheme;
-  bindNavTree();
+  bindNavTree($('#nav-tree'));
 
-  const isTabRoot = ['', 'search', 'review', 'settings'].includes(sec) && r.parts.length <= 1;
+  const isTabRoot = ['', 'search', 'quiz', 'review', 'settings'].includes(sec) && r.parts.length <= 1;
   $('#topbar').innerHTML = `
-    ${!isTabRoot ? `<button class="icon-btn" id="back-btn" aria-label="返回">${icon('back')}</button>` : '<span style="width:36px"></span>'}
+    ${!isTabRoot ? `<button class="icon-btn" id="back-btn" aria-label="返回">${icon('back')}</button>` : `<button class="icon-btn" id="menu-btn" aria-label="開啟分類選單">${icon('menu')}</button>`}
     <div class="topbar-title">${esc(title || (sec === '' ? (roots[0]?.title || config.appName) : ''))}</div>
     <button class="icon-btn" id="theme-btn-m" aria-label="切換深淺色">${icon(currentTheme() === 'dark' ? 'sun' : 'moon')}</button>`;
   $('#theme-btn-m').onclick = toggleTheme;
+  const mb = $('#menu-btn');
+  if (mb) mb.onclick = openDrawer;
   const bb = $('#back-btn');
   if (bb) bb.onclick = () => (back ? (location.hash = back) : history.length > 1 ? history.back() : (location.hash = '#/'));
 
-  const tabs = [['', 'home', '首頁'], ['search', 'search', '搜尋'], ['review', 'cards', '測驗'], ['settings', 'gear', '設定']];
+  const tabs = [['', 'home', '首頁'], ['search', 'search', '搜尋'], ['quiz', 'quiz', '出題'], ['settings', 'gear', '設定']];
   $('#tabbar').innerHTML = tabs.map(([k, ic, label]) => {
     const active = sec === k || (k === '' && (sec === 'c' || sec === 'p'));
     return `<a class="tab ${active ? 'active' : ''}" href="#/${k}">${icon(ic)}<span>${label}</span></a>`;
@@ -213,8 +242,7 @@ function renderNavTree(sec, activeId) {
   }).join('');
 }
 
-function bindNavTree() {
-  const tree = $('#nav-tree');
+function bindNavTree(tree = $('#nav-tree')) {
   if (!tree) return;
   tree.addEventListener('click', (e) => {
     const btn = e.target.closest('[data-toggle]');
@@ -500,13 +528,35 @@ async function pageView(pid, tab = 'read') {
   }).join('');
 
   const focus = prefs.get('focus', false);
+  const mask = prefs.get('mask', false);
+  const bmOn = isBookmarked(pid);
+  const memoText = getMemo(pid);
+  const tableBlocks = [];
+  let toggleCount = 0;
+  walk(content.blocks, (b) => {
+    if (b.type === 'table' && b.rows?.length) {
+      const label = b.header ? b.rows[0].map(plain).filter(Boolean).slice(0, 2).join(' · ') : `表格 ${tableBlocks.length + 1}`;
+      tableBlocks.push({ id: b.id, label: label || `表格 ${tableBlocks.length + 1}` });
+    }
+    if (b.type === 'toggle' || (b.toggleable && /^heading_/.test(b.type))) toggleCount++;
+  });
+
   view.innerHTML = `
-  <div class="reader ${toc.length > 2 ? '' : 'no-toc'} ${focus ? 'focus-mode' : ''}" id="reader">
+  <div class="reader ${toc.length > 2 ? '' : 'no-toc'} ${focus ? 'focus-mode' : ''} ${mask ? 'mask-mode' : ''}" id="reader">
     <article>
       <div class="crumbs"><a href="#/">首頁</a>${icon('chev')}<a href="#/c/${p.cid}">${esc(c?.title || '')}</a>${parent ? `${icon('chev')}<a href="#/p/${parent.id}">${esc(parent.title)}</a>` : ''}</div>
       <h1 class="page-title">${p.icon ? `<span class="emoji">${emojiOf(p)}</span>` : ''}${esc(p.title)}</h1>
       ${props ? `<dl class="prop-table">${props}</dl>` : ''}
-      <div class="page-meta"><span>更新於 ${ago(p.lastEdited)}</span><a href="${esc(p.notion)}" target="_blank" rel="noopener">${icon('ext')}在 Notion 開啟</a></div>
+      <div class="page-meta">
+        <span>更新於 ${ago(p.lastEdited)}</span>
+        <a href="${esc(p.notion)}" target="_blank" rel="noopener">${icon('ext')}在 Notion 開啟</a>
+        <button type="button" class="bm-btn ${bmOn ? 'on' : ''}" id="bm-btn">${icon(bmOn ? 'bookmarkFill' : 'bookmark')}${bmOn ? '已收藏' : '加入書籤'}</button>
+        <button type="button" class="mini-tool" id="memo-toggle">${icon('note')}${memoText ? '編輯個人備註' : '個人備註'}</button>
+      </div>
+      <div class="memo-box" id="memo-box" style="display:${memoText ? 'block' : 'none'}">
+        <div class="memo-head"><span>個人臨床備註（僅本人可見，自動同步）</span><span class="muted" id="memo-status">${memoText ? '已儲存' : ''}</span></div>
+        <textarea id="memo-ta" placeholder="記下你的臨床心得、老師提醒或常錯考點…">${esc(memoText)}</textarea>
+      </div>
       <div class="segmented read-seg" id="read-seg" role="group" aria-label="閱讀進度">
         ${['unread', 'reading', 'done'].map((st) => `<button data-st="${st}" class="${readSt === st ? 'on' : ''}">${READ_LABELS[st]}</button>`).join('')}
       </div>
@@ -519,9 +569,17 @@ async function pageView(pid, tab = 'read') {
           <button data-tab="quiz" class="${tab === 'quiz' ? 'on' : ''}">測驗</button>
         </div>
         <span class="sp"></span>
-        ${tab === 'read' ? `<label class="switch" title="淡化一般文字，只留粗體與顏色標記"><input type="checkbox" id="focus-sw" ${focus ? 'checked' : ''}>重點模式</label>` : ''}
+        ${tab === 'read' ? `
+          <label class="switch" title="淡化一般文字，只留粗體與顏色標記"><input type="checkbox" id="focus-sw" ${focus ? 'checked' : ''}>重點模式</label>
+          <label class="switch" title="遮住所有彩色重點詞，點一下個別顯示"><input type="checkbox" id="mask-sw" ${mask ? 'checked' : ''}>遮住重點</label>
+        ` : ''}
       </div>
-      ${legend.length && (tab === 'read' || tab === 'hl') ? `<div class="legend">${legend.map(([k, v]) => `<span><i class="b-${k}" style="background:var(--c-${k})"></i>${esc(v)}</span>`).join('')}</div>` : ''}
+      ${tab === 'read' && (tableBlocks.length || toggleCount) ? `
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin:4px 0 8px">
+          ${tableBlocks.length ? `<button type="button" class="mini-tool" id="tbl-jump-btn">${icon('table')}表格目錄（${tableBlocks.length}）</button>` : ''}
+          ${toggleCount ? `<button type="button" class="mini-tool" id="tgl-all-btn" data-open="0">展開所有 Toggle（${toggleCount}）</button>` : ''}
+        </div>` : ''}
+      ${legend.length && (tab === 'read' || tab === 'hl') ? `<div class="legend">${legend.map(([k, v]) => `<span><i class="b-${k}" style="background:var(--c-${k})"></i>${esc(v)}</span>`).join('')}${tab === 'read' && mask ? '<span style="color:var(--accent);font-weight:600">（點色塊可翻開答案）</span>' : ''}</div>` : ''}
 
       <div id="tab-body"></div>
     </article>
@@ -534,6 +592,56 @@ async function pageView(pid, tab = 'read') {
   if (tab === 'hl') body.innerHTML = highlightsHtml(hl);
   if (tab === 'cards') body.innerHTML = cardListHtml(myCards, pid);
   if (tab === 'quiz') renderQuizWidget(body, [{ page: p, blocks: content.blocks }], { backHref: `#/p/${pid}` });
+
+  // 書籤切換
+  $('#bm-btn').onclick = () => {
+    const on = toggleBookmark({ pid, pageTitle: p.title, label: p.title });
+    const btn = $('#bm-btn');
+    btn.classList.toggle('on', on);
+    btn.innerHTML = `${icon(on ? 'bookmarkFill' : 'bookmark')}${on ? '已收藏' : '加入書籤'}`;
+    toast(on ? '已加入書籤' : '已移除書籤');
+    renderChrome();
+  };
+
+  // 個人備註
+  $('#memo-toggle').onclick = () => {
+    const box = $('#memo-box');
+    const showing = box.style.display !== 'none';
+    box.style.display = showing ? 'none' : 'block';
+    if (!showing) $('#memo-ta').focus();
+  };
+  let memoTimer = null;
+  $('#memo-ta').oninput = (e) => {
+    const stEl = $('#memo-status');
+    stEl.textContent = '儲存中…';
+    clearTimeout(memoTimer);
+    memoTimer = setTimeout(() => {
+      setMemo(pid, e.target.value);
+      stEl.textContent = e.target.value.trim() ? `已儲存${currentUser ? '（同步中）' : ''}` : '已清除';
+    }, 500);
+  };
+
+  // 遮罩模式：點色塊翻開 / 收回
+  if (tab === 'read') {
+    body.addEventListener('click', (e) => {
+      if (!$('#reader')?.classList.contains('mask-mode')) return;
+      const sp = e.target.closest("span[class*='c-'], span[class*='b-']");
+      if (sp) sp.classList.toggle('revealed');
+    });
+  }
+
+  // 表格快速跳轉
+  const tjb = $('#tbl-jump-btn');
+  if (tjb) tjb.onclick = () => openSheet(`<h3>本頁表格</h3><nav><ul class="toc">${tableBlocks.map((t, i) => `<li><a href="#" data-jump="${t.id}">表格 ${i + 1}：${esc(t.label)}</a></li>`).join('')}</ul></nav>`);
+
+  // 展開/收合所有 Toggle
+  const tabtn = $('#tgl-all-btn');
+  if (tabtn) tabtn.onclick = () => {
+    const openAll = tabtn.dataset.open !== '1';
+    $$('#tab-body details.toggle').forEach((d) => { d.open = openAll; });
+    tabtn.dataset.open = openAll ? '1' : '0';
+    tabtn.textContent = `${openAll ? '收合' : '展開'}所有 Toggle（${toggleCount}）`;
+  };
 
   $('#read-seg').onclick = (e) => {
     const b = e.target.closest('button[data-st]');
@@ -549,6 +657,13 @@ async function pageView(pid, tab = 'read') {
   });
   const sw = $('#focus-sw');
   if (sw) sw.onchange = () => { prefs.set('focus', sw.checked); $('#reader').classList.toggle('focus-mode', sw.checked); };
+  const msw = $('#mask-sw');
+  if (msw) msw.onchange = () => {
+    prefs.set('mask', msw.checked);
+    $('#reader').classList.toggle('mask-mode', msw.checked);
+    if (!msw.checked) $$('.revealed', body).forEach((el) => el.classList.remove('revealed'));
+    toast(msw.checked ? '已開啟遮罩模式，點色塊顯示答案' : '已顯示所有重點');
+  };
   const fab = $('#toc-fab');
   if (fab) fab.onclick = () => openSheet(`<h3>目錄</h3>${tocHtml(toc)}`);
 
@@ -581,16 +696,37 @@ const tocHtml = (toc) => `<nav><ul class="toc">${toc.map((h) => `<li><a href="#"
 function scrollSpy() {
   const heads = $$('.prose h2, .prose h3');
   const links = new Map($$('.toc-rail [data-toc]').map((a) => [a.dataset.toc, a]));
-  const io = new IntersectionObserver((entries) => {
-    const vis = entries.filter((e) => e.isIntersecting).sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top)[0];
-    if (!vis) return;
-    const id = vis.target.id.slice(2);
+  if (!heads.length || !links.size) return;
+
+  const setActive = (id) => {
     if (!links.has(id)) return;
     links.forEach((a) => a.classList.remove('active'));
     links.get(id).classList.add('active');
+  };
+
+  const syncFromScroll = () => {
+    const topThreshold = 130;
+    let current = heads[0].id.slice(2);
+    for (const h of heads) {
+      if (h.getBoundingClientRect().top <= topThreshold) current = h.id.slice(2);
+      else break;
+    }
+    setActive(current);
+  };
+
+  const io = new IntersectionObserver((entries) => {
+    const vis = entries.filter((e) => e.isIntersecting).sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top)[0];
+    if (vis) setActive(vis.target.id.slice(2));
   }, { rootMargin: '-80px 0px -70% 0px' });
   heads.forEach((h) => io.observe(h));
-  cleanup.push(() => io.disconnect());
+
+  // 修正：視窗從手機拉回電腦或捲動結束時，重新計算目前章節高亮
+  window.addEventListener('resize', syncFromScroll, { passive: true });
+  syncFromScroll();
+  cleanup.push(() => {
+    io.disconnect();
+    window.removeEventListener('resize', syncFromScroll);
+  });
 }
 
 function highlightsHtml(sections) {
@@ -760,43 +896,65 @@ function shuffle(a) { for (let i = a.length - 1; i > 0; i--) { const j = Math.fl
 function searchView(q0 = '') {
   setTitle('搜尋');
   renderChrome('搜尋');
+
+  const years = [...new Set(idx.pages.map((p) => propValName(p, 'Year')).filter(Boolean))].sort((a, b) => b.localeCompare(a));
+  const societies = [...new Set(idx.pages.map((p) => propValName(p, 'Society')).filter(Boolean))].sort();
+  const cats = [...new Set(idx.pages.map((p) => categoryOf(p)).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'zh-Hant'));
+
   view.innerHTML = `
     <div class="search-page">
       <h1 class="sr-only">搜尋</h1>
       <label class="search-box">${icon('search')}<input id="q" type="search" placeholder="搜尋所有筆記內容…" value="${esc(q0)}" autocomplete="off" enterkeyhint="search"></label>
-      <div class="results" id="results"><p class="muted" style="text-align:center;padding:30px 0">輸入關鍵字，可用空白分隔多個詞</p></div>
+      <div class="search-filters">
+        <select class="select" id="sf-coll" aria-label="資料庫"><option value="">全部資料庫</option>${idx.collections.map((c) => `<option value="${esc(c.id)}">${esc(c.title)}</option>`).join('')}</select>
+        ${cats.length ? `<select class="select" id="sf-cat" aria-label="分類 / 手術類型"><option value="">全部分類／術式</option>${cats.map((x) => `<option value="${esc(x)}">${esc(x)}</option>`).join('')}</select>` : ''}
+        ${years.length ? `<select class="select" id="sf-year" aria-label="年份"><option value="">全部年份</option>${years.map((x) => `<option value="${esc(x)}">${esc(x)}</option>`).join('')}</select>` : ''}
+        ${societies.length ? `<select class="select" id="sf-soc" aria-label="學會"><option value="">全部學會</option>${societies.map((x) => `<option value="${esc(x)}">${esc(x)}</option>`).join('')}</select>` : ''}
+      </div>
+      <div class="results" id="results"><p class="muted" style="text-align:center;padding:30px 0">輸入關鍵字，或選擇上方篩選條件</p></div>
     </div>`;
   const input = $('#q');
   const out = $('#results');
+  const sfColl = $('#sf-coll');
+  const sfCat = $('#sf-cat');
+  const sfYear = $('#sf-year');
+  const sfSoc = $('#sf-soc');
   setTimeout(() => input.focus(), 50);
   let docs = null;
-  loadSearch().then((d) => { docs = d; if (input.value) run(); }).catch(() => { out.innerHTML = '<p class="muted">無法載入搜尋資料</p>'; });
+  loadSearch().then((d) => { docs = d; if (input.value || hasFilter()) run(); }).catch(() => { out.innerHTML = '<p class="muted">無法載入搜尋資料</p>'; });
 
+  const hasFilter = () => !!(sfColl?.value || sfCat?.value || sfYear?.value || sfSoc?.value);
   let t;
   input.oninput = () => { clearTimeout(t); t = setTimeout(run, 120); };
+  [sfColl, sfCat, sfYear, sfSoc].forEach((el) => { if (el) el.onchange = run; });
+
   function run() {
     const q = input.value.trim();
     history.replaceState(null, '', `#/search${q ? `?q=${encodeURIComponent(q)}` : ''}`);
     if (!docs) return;
-    if (!q) { out.innerHTML = ''; return; }
+    if (!q && !hasFilter()) { out.innerHTML = ''; return; }
     const terms = q.toLowerCase().split(/\s+/).filter(Boolean);
     const res = [];
     for (const d of docs) {
-      if (!terms.every((tm) => d.lower.includes(tm))) continue;
       const p = idx.pageById.get(d.id);
       if (!p) continue;
+      if (sfColl?.value && p.cid !== sfColl.value) continue;
+      if (sfCat?.value && categoryOf(p) !== sfCat.value) continue;
+      if (sfYear?.value && propValName(p, 'Year') !== sfYear.value) continue;
+      if (sfSoc?.value && propValName(p, 'Society') !== sfSoc.value) continue;
+      if (terms.length && !terms.every((tm) => d.lower.includes(tm))) continue;
       const tl = p.title.toLowerCase();
       let score = terms.reduce((s, tm) => s + (tl.includes(tm) ? 100 : 0) + Math.min(20, d.lower.split(tm).length - 1), 0);
       res.push({ d, p, score });
     }
-    res.sort((a, b) => b.score - a.score);
+    res.sort((a, b) => b.score - a.score || b.p.lastEdited.localeCompare(a.p.lastEdited));
     out.innerHTML = res.length
-      ? `<p class="muted" style="font-size:13px;margin:0">找到 ${res.length} 篇</p>` + res.slice(0, 50).map(({ d, p }) => `
+      ? `<p class="muted" style="font-size:13px;margin:0">找到 ${res.length} 篇</p>` + res.slice(0, 60).map(({ d, p }) => `
         <a class="card result" href="#/p/${p.id}">
-          <div class="rt">${emojiOf(p)} ${mark(p.title, terms)}<span class="rc">${esc(idx.collById.get(p.cid)?.title || '')}</span></div>
-          ${snippets(d.text, terms).map((s) => `<div class="snip">${s}</div>`).join('')}
+          <div class="rt">${emojiOf(p)} ${terms.length ? mark(p.title, terms) : esc(p.title)}<span class="rc">${esc(idx.collById.get(p.cid)?.title || '')}</span></div>
+          ${terms.length ? snippets(d.text, terms).map((s) => `<div class="snip">${s}</div>`).join('') : ''}
         </a>`).join('')
-      : '<div class="empty"><div class="big">🔍</div>找不到「' + esc(q) + '」</div>';
+      : '<div class="empty"><div class="big">🔍</div>找不到符合條件的筆記</div>';
   }
 }
 function mark(text, terms) {
@@ -916,8 +1074,213 @@ function offline() {
   view.innerHTML = '<div class="empty"><div class="big">📡</div>目前離線，且這篇筆記還沒有快取<br><br><button class="btn" onclick="location.reload()">重試</button></div>';
 }
 
+// ---------- 多章節混合出題選取頁 ----------
+async function quizHome() {
+  setTitle('混合出題測驗');
+  renderChrome('混合出題測驗', '#/');
+  const savedSel = new Set(prefs.get('quizSel', []));
+
+  view.innerHTML = `
+    <div class="quiz-wrap">
+      <div class="crumbs"><a href="#/">首頁</a>${icon('chev')}<span>混合出題</span></div>
+      <h1 class="h-display">混合出題測驗</h1>
+      <p class="lede">可跨分類勾選多個章節混合出題（單選＋複選），答錯的題目會自動收錄到「錯題本」。</p>
+      <div class="qp-toolbar">
+        <label class="filter-input" style="max-width:300px">${icon('search')}<input id="qp-q" placeholder="搜尋章節名稱…" autocomplete="off"></label>
+        <button type="button" class="btn" id="qp-clear">全部取消</button>
+      </div>
+      <div id="qp-groups"></div>
+      <div class="qp-sticky">
+        <span id="qp-count" style="font-weight:600;font-size:14.5px">已選 ${savedSel.size} 個章節</span>
+        <button type="button" class="btn primary" id="qp-start" ${savedSel.size ? '' : 'disabled'}>開始混合出題</button>
+      </div>
+    </div>`;
+
+  const groupsEl = $('#qp-groups');
+  const countEl = $('#qp-count');
+  const startBtn = $('#qp-start');
+
+  const updateCount = () => {
+    prefs.set('quizSel', [...savedSel]);
+    countEl.textContent = `已選 ${savedSel.size} 個章節`;
+    startBtn.disabled = savedSel.size === 0;
+  };
+
+  const drawGroups = (kw = '') => {
+    const q = kw.trim().toLowerCase();
+    groupsEl.innerHTML = idx.collections.map((c) => {
+      const ps = pagesIn(c.id).filter((p) => !q || p.title.toLowerCase().includes(q) || (categoryOf(p) || '').toLowerCase().includes(q));
+      if (!ps.length) return '';
+      return `
+        <div class="card qp-group" data-cid="${esc(c.id)}">
+          <div class="qp-group-head">
+            <span>${emojiOf(c, '🗂️')} ${esc(c.title)} <span class="muted" style="font-weight:500">(${ps.length})</span></span>
+            <span class="actions">
+              <button type="button" data-sel-all="${esc(c.id)}">全選</button>
+              <button type="button" data-sel-none="${esc(c.id)}">取消</button>
+            </span>
+          </div>
+          <div class="qp-list">
+            ${ps.map((p) => `<label class="qp-item" title="${esc(p.title)}"><input type="checkbox" value="${esc(p.id)}" ${savedSel.has(p.id) ? 'checked' : ''}><span>${esc(p.title)}</span></label>`).join('')}
+          </div>
+        </div>`;
+    }).join('') || '<div class="empty"><div class="big">🔍</div>找不到符合的章節</div>';
+  };
+
+  drawGroups();
+  $('#qp-q').oninput = (e) => drawGroups(e.target.value);
+  $('#qp-clear').onclick = () => { savedSel.clear(); updateCount(); drawGroups($('#qp-q').value); };
+
+  groupsEl.addEventListener('change', (e) => {
+    const cb = e.target.closest('input[type="checkbox"]');
+    if (!cb) return;
+    if (cb.checked) savedSel.add(cb.value);
+    else savedSel.delete(cb.value);
+    updateCount();
+  });
+  groupsEl.addEventListener('click', (e) => {
+    const allBtn = e.target.closest('[data-sel-all]');
+    const noneBtn = e.target.closest('[data-sel-none]');
+    if (allBtn) {
+      const cid = allBtn.dataset.selAll;
+      pagesIn(cid).forEach((p) => savedSel.add(p.id));
+      updateCount();
+      drawGroups($('#qp-q').value);
+    } else if (noneBtn) {
+      const cid = noneBtn.dataset.selNone;
+      pagesIn(cid).forEach((p) => savedSel.delete(p.id));
+      updateCount();
+      drawGroups($('#qp-q').value);
+    }
+  });
+
+  startBtn.onclick = async () => {
+    const selectedPages = [...savedSel].map((pid) => idx.pageById.get(pid)).filter(Boolean);
+    if (!selectedPages.length) return;
+    view.innerHTML = `<div class="quiz-wrap"><div class="crumbs"><a href="#/">首頁</a>${icon('chev')}<a href="#/quiz">混合出題</a></div><h1 class="h-display">混合出題（${selectedPages.length} 章）</h1><div id="quiz-host"><div class="card quiz-setup"><p class="muted" style="margin:0">正在載入選取章節以產生題目…</p></div></div></div>`;
+    const sample = selectedPages.length > 20 ? shuffle([...selectedPages]).slice(0, 20) : selectedPages;
+    const loaded = [];
+    for (const p of sample) {
+      try {
+        const content = await loadPage(p.id);
+        loaded.push({ page: p, blocks: content.blocks });
+      } catch {}
+    }
+    const host = $('#quiz-host');
+    if (!host) return;
+    if (!loaded.length) {
+      host.innerHTML = '<div class="empty"><div class="big">📡</div>無法載入選取章節內容<br><br><a class="btn" href="#/quiz">返回</a></div>';
+      return;
+    }
+    renderQuizWidget(host, loaded, { backHref: '#/quiz' });
+  };
+}
+
+// ---------- 錯題本與答題統計 ----------
+function mistakesView() {
+  setTitle('錯題本');
+  renderChrome('錯題本', '#/');
+  const list = getMistakes();
+  const stats = getAllQuiz().stats || {};
+  const statRows = Object.entries(stats)
+    .map(([pid, s]) => ({ pid, p: idx.pageById.get(pid), ...s, pct: s.total ? Math.round((s.right / s.total) * 100) : 0 }))
+    .filter((x) => x.p && x.total > 0)
+    .sort((a, b) => a.pct - b.pct);
+
+  view.innerHTML = `
+    <div class="quiz-wrap">
+      <div class="crumbs"><a href="#/">首頁</a>${icon('chev')}<span>錯題本</span></div>
+      <h1 class="h-display">錯題本</h1>
+      <p class="lede">每次測驗答錯的題目會自動記錄並同步至 Google 帳號，重測答對後即自動移除。</p>
+      <div id="mistakes-host" style="margin-top:18px">
+        ${list.length ? `
+          <div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:14px">
+            <button class="btn primary" id="mk-retry-all">重測全部錯題（${list.length} 題）</button>
+            <button class="btn ghost" id="mk-clear" style="color:var(--c-red)">清空錯題本</button>
+          </div>
+          ${list.map((m) => `
+            <div class="card quiz-review-item">
+              <div style="display:flex;align-items:center;gap:8px;margin-bottom:6px;flex-wrap:wrap">
+                <span class="quiz-type ${m.q.type === 'multi' ? 'multi' : ''}">${m.q.type === 'multi' ? '複選' : esc(m.q.tag || '單選')}</span>
+                <span class="stat-pill">錯 ${m.wrongCount} 次</span>
+                <a class="muted" style="font-size:12.5px" href="#/p/${m.q.pid}">${esc(m.q.pageTitle)}</a>
+                <button class="btn ghost" style="margin-left:auto;height:28px;padding:0 8px;font-size:12.5px" data-mk-del="${esc(m.q.id)}">移除</button>
+              </div>
+              <div class="qt">${esc(m.q.question)}</div>
+              <div class="qa">${esc(m.q.explanation)}</div>
+            </div>`).join('')}`
+        : '<div class="empty"><div class="big">🎉</div>目前沒有錯題！<br><br><a class="btn primary" href="#/quiz">去混合出題練習</a></div>'}
+        ${statRows.length ? `
+          <div class="section-head"><h2>各章節答對率</h2></div>
+          <div class="card" style="padding:4px 16px">
+            ${statRows.slice(0, 15).map((r) => `
+              <div class="list-row" style="border-bottom:1px solid var(--line-soft)">
+                <a class="t" href="#/p/${r.pid}/quiz">${esc(r.p.title)}</a>
+                <span class="muted" style="font-size:12.5px">${r.right} / ${r.total}</span>
+                <span class="read-badge ${r.pct >= 80 ? 'done' : r.pct >= 60 ? 'reading' : 'unread'}">${r.pct}%</span>
+              </div>`).join('')}
+          </div>` : ''}
+      </div>
+    </div>`;
+
+  const retryAll = $('#mk-retry-all');
+  if (retryAll) retryAll.onclick = () => {
+    const qs = list.map((m) => m.q);
+    renderQuizWidget($('#mistakes-host'), [], { backHref: '#/mistakes', directQuestions: qs });
+  };
+  const clr = $('#mk-clear');
+  if (clr) clr.onclick = () => { if (confirm('確定要清空所有錯題？')) { clearMistakes(); renderChrome(); mistakesView(); } };
+  $$('[data-mk-del]').forEach((b) => b.onclick = () => {
+    removeMistake(b.dataset.mkDel);
+    renderChrome();
+    mistakesView();
+  });
+}
+
+// ---------- 個人書籤與臨床筆記 ----------
+function bookmarksView() {
+  setTitle('書籤與筆記');
+  renderChrome('書籤與筆記', '#/');
+  const bms = getBookmarks().filter((b) => idx.pageById.has(b.pid));
+  const memos = Object.values(getAllNotes().memos || {})
+    .filter((m) => idx.pageById.has(m.pid) && m.text)
+    .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+
+  view.innerHTML = `
+    <div class="quiz-wrap">
+      <div class="crumbs"><a href="#/">首頁</a>${icon('chev')}<span>書籤與筆記</span></div>
+      <h1 class="h-display">書籤與筆記</h1>
+      <p class="lede">僅你本人可見，並自動透過 Google 帳號跨裝置同步。</p>
+      <div class="section-head"><h2>收藏書籤（${bms.length}）</h2></div>
+      ${bms.length ? `<div class="list">${bms.map((b) => `
+        <div class="list-row">
+          <span class="emoji">${emojiOf(idx.pageById.get(b.pid))}</span>
+          <a class="t" href="#/p/${b.pid}">${esc(b.label || b.pageTitle)}</a>
+          <span class="when">${ago(new Date(b.createdAt).toISOString())}</span>
+          <button class="icon-btn" data-bm-del="${esc(b.key)}" aria-label="移除">${icon('x')}</button>
+        </div>`).join('')}</div>`
+      : '<div class="card" style="padding:18px;text-align:center;color:var(--ink-3);font-size:14px">尚無書籤，在任一篇筆記上方點「加入書籤」即可收藏。</div>'}
+
+      <div class="section-head"><h2>個人臨床備註（${memos.length}）</h2></div>
+      ${memos.length ? memos.map((m) => {
+        const p = idx.pageById.get(m.pid);
+        return `<a class="card quiz-review-item" style="display:block" href="#/p/${m.pid}">
+          <div style="display:flex;align-items:center;gap:8px;margin-bottom:6px"><b>${esc(p.title)}</b><span class="muted" style="margin-left:auto;font-size:12px">${ago(new Date(m.updatedAt).toISOString())}</span></div>
+          <div class="qa">${esc(m.text)}</div>
+        </a>`;
+      }).join('') : '<div class="card" style="padding:18px;text-align:center;color:var(--ink-3);font-size:14px">尚無個人備註，在任一篇筆記上方點「個人備註」即可撰寫。</div>'}
+    </div>`;
+
+  $$('[data-bm-del]').forEach((b) => b.onclick = () => {
+    removeBookmark(b.dataset.bmDel);
+    renderChrome();
+    bookmarksView();
+  });
+}
+
 // ---------- 章節出題測驗（單選 / 複選） ----------
 async function quizView(scope, id) {
+  if (!scope) return quizHome();
   let pages = [];
   let title = '測驗';
   let backHref = '#/';
@@ -965,6 +1328,10 @@ function renderQuizWidget(container, sources, opts = {}) {
   let limit = 10;
 
   const showSetup = () => {
+    if (opts.directQuestions) {
+      if (opts.backHref) location.hash = opts.backHref;
+      return;
+    }
     const availAll = buildQuiz(sources, { mode: 'mixed', limit: Infinity });
     const availSingle = availAll.filter((q) => q.type === 'single').length;
     const availMulti = availAll.filter((q) => q.type === 'multi').length;
@@ -1114,6 +1481,8 @@ function renderQuizWidget(container, sources, opts = {}) {
     };
 
     const showSummary = () => {
+      recordQuizResult(records);
+      renderChrome();
       const right = records.filter((r) => r.ok).length;
       const pct = records.length ? Math.round((right / records.length) * 100) : 0;
       const wrongs = records.filter((r) => !r.ok);
@@ -1129,6 +1498,7 @@ function renderQuizWidget(container, sources, opts = {}) {
           <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap">
             ${wrongs.length ? `<button class="btn" id="qz-retry-wrong">只重測錯題（${wrongs.length}）</button>` : ''}
             <button class="btn primary" id="qz-again">重新出題</button>
+            <a class="btn" href="#/mistakes">查看錯題本</a>
             ${opts.backHref ? `<a class="btn" href="${opts.backHref}">返回</a>` : ''}
           </div>
         </div>
@@ -1145,7 +1515,8 @@ function renderQuizWidget(container, sources, opts = {}) {
     renderQ();
   };
 
-  showSetup();
+  if (opts.directQuestions?.length) runQuiz(opts.directQuestions);
+  else showSetup();
 }
 
 // ---------- 強制登入與授權驗證畫面 ----------
@@ -1211,12 +1582,32 @@ async function router() {
   else if (a === 'c') collectionView(b, q.get('cat'));
   else if (a === 'p') await pageView(b, c || 'read');
   else if (a === 'quiz') await quizView(b, c);
+  else if (a === 'mistakes') mistakesView();
+  else if (a === 'bookmarks') bookmarksView();
   else if (a === 'review' && !b) reviewHome();
   else if (a === 'review') reviewSession(b, c);
   else if (a === 'search') searchView(q.get('q') || '');
   else if (a === 'settings') settingsView();
   else notFound();
   view.focus({ preventScroll: true });
+}
+
+let updateToastShown = false;
+async function checkForUpdates() {
+  if (!idx || updateToastShown) return;
+  try {
+    const r = await fetch(`${BASE}data/index.json?t=${Date.now()}`, { cache: 'no-store' });
+    if (!r.ok) return;
+    const latest = await r.json();
+    if (latest?.syncedAt && latest.syncedAt > idx.syncedAt) {
+      updateToastShown = true;
+      const el = document.createElement('div');
+      el.className = 'toast toast-update';
+      el.innerHTML = '<span>有新筆記已同步</span><button>立即更新</button>';
+      el.querySelector('button').onclick = () => location.reload();
+      document.body.appendChild(el);
+    }
+  } catch {}
 }
 
 async function ensureAppLoaded() {
@@ -1245,6 +1636,11 @@ async function ensureAppLoaded() {
         location.hash = '#/search';
       }
     });
+    // 偵測背景同步完成的新版本筆記
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') checkForUpdates();
+    });
+    setInterval(checkForUpdates, 10 * 60 * 1000);
   }
   return true;
 }
@@ -1263,15 +1659,19 @@ async function start() {
     if (unsubSync) { unsubSync(); unsubSync = null; }
 
     if (!user) {
-      setCloudHooks({ onSrsSave: null, onReadsSave: null });
+      setCloudHooks({ onSrsSave: null, onReadsSave: null, onQuizSave: null, onNotesSave: null });
       replaceReads({});
+      replaceQuiz({});
+      replaceNotes({});
       renderAuthGate('signin');
       return;
     }
 
     if (!isAuthorizedUser(user)) {
-      setCloudHooks({ onSrsSave: null, onReadsSave: null });
+      setCloudHooks({ onSrsSave: null, onReadsSave: null, onQuizSave: null, onNotesSave: null });
       replaceReads({});
+      replaceQuiz({});
+      replaceNotes({});
       renderAuthGate('denied', user.email || '');
       return;
     }
@@ -1282,9 +1682,13 @@ async function start() {
     setCloudHooks({
       onSrsSave: (d) => pushSrsCloud(user.uid, d),
       onReadsSave: (d) => pushReadsCloud(user.uid, d),
+      onQuizSave: (d) => pushQuizCloud(user.uid, d),
+      onNotesSave: (d) => pushNotesCloud(user.uid, d),
     });
     let firstSrs = true;
     let firstReads = true;
+    let firstQuiz = true;
+    let firstNotes = true;
     unsubSync = subscribeUserSync(user.uid, {
       onSrs: (remote) => {
         const changed = remote ? mergeSrsCloud(remote) : false;
@@ -1303,6 +1707,30 @@ async function start() {
           if (Object.keys(local).length) pushReadsCloud(user.uid, local);
         }
         if (changed) router();
+      },
+      onQuiz: (remote) => {
+        const changed = remote ? mergeQuizCloud(remote) : false;
+        if (firstQuiz) {
+          firstQuiz = false;
+          const local = getAllQuiz();
+          if (Object.keys(local.stats || {}).length || Object.keys(local.mistakes || {}).length) pushQuizCloud(user.uid, local);
+        }
+        if (changed) {
+          renderChrome();
+          if (route().parts[0] === 'mistakes') mistakesView();
+        }
+      },
+      onNotes: (remote) => {
+        const changed = remote ? mergeNotesCloud(remote) : false;
+        if (firstNotes) {
+          firstNotes = false;
+          const local = getAllNotes();
+          if (Object.keys(local.bookmarks || {}).length || Object.keys(local.memos || {}).length) pushNotesCloud(user.uid, local);
+        }
+        if (changed) {
+          renderChrome();
+          if (route().parts[0] === 'bookmarks') bookmarksView();
+        }
       },
     });
     router();
