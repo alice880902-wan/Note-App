@@ -20,13 +20,13 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const OUT = path.resolve(__dirname, '../public/data');
 const API_KEY = process.env.GEMINI_API_KEY;
 const MODEL = process.env.GEMINI_MODEL || 'gemini-helium';
-const MODELS = (process.env.GEMINI_MODELS || `${MODEL},gemini-3.5-flash-lite,gemini-3.1-flash-lite`)
+const MODELS = (process.env.GEMINI_MODELS || `${MODEL},gemini-3.5-flash-lite`)
   .split(',').map((s) => s.trim()).filter(Boolean).filter((v, i, a) => a.indexOf(v) === i);
 const PREV = (process.env.PREVIOUS_DATA_URL || '').replace(/\/$/, '');
 const TARGET_COLLS = (process.env.QUIZ_COLLECTIONS || '教科書筆記,Guidelines')
   .split(',').map((s) => s.trim()).filter(Boolean);
 const MAX_PAGES = Math.max(1, +(process.env.QUIZ_MAX_PAGES || 12));
-const PER_PAGE = Math.max(2, Math.min(15, +(process.env.QUIZ_PER_PAGE || 8)));
+const PER_PAGE = Math.max(2, Math.min(15, +(process.env.QUIZ_PER_PAGE || 10)));
 const FORCE = process.env.QUIZ_FORCE === '1' || process.env.QUIZ_FORCE === 'true';
 
 if (!API_KEY) {
