@@ -20,11 +20,13 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const OUT = path.resolve(__dirname, '../public/data');
 const API_KEY = process.env.GEMINI_API_KEY;
 const MODEL = process.env.GEMINI_MODEL || 'gemini-helium';
+const MODELS = (process.env.GEMINI_MODELS || `${MODEL},gemini-3.5-flash-lite,gemini-3.1-flash-lite`)
+  .split(',').map((s) => s.trim()).filter(Boolean).filter((v, i, a) => a.indexOf(v) === i);
 const PREV = (process.env.PREVIOUS_DATA_URL || '').replace(/\/$/, '');
 const TARGET_COLLS = (process.env.QUIZ_COLLECTIONS || '教科書筆記,Guidelines')
   .split(',').map((s) => s.trim()).filter(Boolean);
-const MAX_PAGES = Math.max(1, +(process.env.QUIZ_MAX_PAGES || 20));
-const PER_PAGE = Math.max(2, Math.min(8, +(process.env.QUIZ_PER_PAGE || 4)));
+const MAX_PAGES = Math.max(1, +(process.env.QUIZ_MAX_PAGES || 12));
+const PER_PAGE = Math.max(2, Math.min(15, +(process.env.QUIZ_PER_PAGE || 8)));
 const FORCE = process.env.QUIZ_FORCE === '1' || process.env.QUIZ_FORCE === 'true';
 
 if (!API_KEY) {
@@ -41,6 +43,7 @@ const withTimeout = (promise, ms, label) => {
     new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`${label} 逾時（>${ms / 1000}s）`)), ms); }),
   ]);
 };
+const isRateLimit = (err) => /429|rate limit|quota|resource_exhausted/i.test(err?.message || String(err));
 
 const QUIZ_SCHEMA = {
   type: 'object',
@@ -86,13 +89,14 @@ async function loadPrevBank() {
   }
 }
 
-async function generateForPage(page, text, collTitle) {
+async function generateForPage(page, text, collTitle, modelName) {
   const snippet = text.slice(0, 14000);
+  const minMulti = Math.max(1, Math.floor(PER_PAGE / 3));
   const prompt = [
-    `你是一位台灣泌尿外科專科考試出題委員。請嚴格根據以下筆記內容，出 ${PER_PAGE} 題高品質「臨床情境題」（繁體中文，保留常見英文醫學專有名詞）。`,
+    `你是一位台灣泌尿外科專科考試出題委員。請嚴格根據以下筆記內容，一次出 ${PER_PAGE} 題高品質「臨床情境題」（繁體中文，保留常見英文醫學專有名詞）。`,
     `要求：`,
-    `1. 必須以真實感的臨床病人情境（年齡、性別、症狀、PSA／影像／病理／術後狀況等）切入，考驗鑑別診斷、檢查選擇、分期判讀或治療決策。`,
-    `2. 題型混合：至少 1 題複選題（type: "multi"，2–3 個正解，題幹結尾加上「（複選）」），其餘為單選題（type: "single"，1 個正解）。`,
+    `1. 必須以真實感的臨床病人情境（年齡、性別、症狀、PSA／影像／病理／術後狀況等）切入，盡量平均涵蓋筆記中的不同重點章節與 Pitfalls，考驗鑑別診斷、檢查選擇、分期判讀或治療決策。`,
+    `2. 題型混合：至少 ${minMulti} 題複選題（type: "multi"，2–3 個正解，題幹結尾加上「（複選）」），其餘為單選題（type: "single"，1 個正解）。`,
     `3. 每題提供 4 個選項（複選題可 4–5 個），干擾項需具臨床誘答力且長度相近，不可出現「以上皆是／以上皆非」。選項不要加 A. B. C. D. 前綴。`,
     `4. 正解與詳解必須完全符合以下筆記內容，不可杜撰筆記未支持的新結論。`,
     ``,
@@ -104,7 +108,7 @@ async function generateForPage(page, text, collTitle) {
 
   const interaction = await withTimeout(
     ai.interactions.create({
-      model: MODEL,
+      model: modelName,
       input: prompt,
       store: false,
       response_format: {
@@ -147,6 +151,15 @@ async function generateForPage(page, text, collTitle) {
     .filter(Boolean);
 }
 
+async function saveBank(nextPages, activeModel) {
+  const out = {
+    updatedAt: new Date().toISOString(),
+    model: activeModel,
+    pages: nextPages,
+  };
+  await fs.writeFile(path.join(OUT, 'quiz-bank.json'), JSON.stringify(out));
+}
+
 async function main() {
   const t0 = Date.now();
   const index = JSON.parse(await fs.readFile(path.join(OUT, 'index.json'), 'utf8'));
@@ -169,8 +182,9 @@ async function main() {
   let reused = 0;
   let skipped = 0;
   let failed = 0;
+  let modelIdx = 0;
 
-  console.log(`🤖 AI 題庫同步（模型：${MODEL}，目標資料庫：${TARGET_COLLS.join('、')}，共 ${targets.length} 篇）`);
+  console.log(`🤖 AI 題庫同步（模型順序：${MODELS.join(' → ')}，每篇 ${PER_PAGE} 題，目標資料庫：${TARGET_COLLS.join('、')}，共 ${targets.length} 篇）`);
 
   for (const p of targets) {
     const cached = nextPages[p.id];
@@ -179,6 +193,10 @@ async function main() {
       continue;
     }
     if (generated >= MAX_PAGES) {
+      skipped++;
+      continue;
+    }
+    if (modelIdx >= MODELS.length) {
       skipped++;
       continue;
     }
@@ -192,28 +210,37 @@ async function main() {
     if (text.length < 250) continue;
 
     const collTitle = collById.get(p.cid)?.title || '';
-    try {
-      const qs = await generateForPage(p, text, collTitle);
-      if (qs.length) {
-        nextPages[p.id] = { lastEdited: p.lastEdited, model: MODEL, questions: qs };
-        generated++;
-        console.log(`  ✅ ${p.title}：${qs.length} 題`);
+    let done = false;
+    while (modelIdx < MODELS.length && !done) {
+      const activeModel = MODELS[modelIdx];
+      try {
+        const qs = await generateForPage(p, text, collTitle, activeModel);
+        if (qs.length) {
+          nextPages[p.id] = { lastEdited: p.lastEdited, model: activeModel, questions: qs };
+          generated++;
+          // 每完成一篇就存檔，避免途中遇 429 或逾時白跑
+          await saveBank(nextPages, activeModel);
+          console.log(`  ✅ ${p.title}：${qs.length} 題（${activeModel}）`);
+        }
+        done = true;
+        await sleep(1000);
+      } catch (e) {
+        if (isRateLimit(e)) {
+          console.warn(`  ⏳ ${activeModel} 達每日額度上限（429），${modelIdx + 1 < MODELS.length ? `自動切換至 ${MODELS[modelIdx + 1]}` : '停止本次產生並保留已完成的題庫'}`);
+          modelIdx++;
+        } else {
+          failed++;
+          console.warn(`  ⚠️ ${p.title} 出題失敗（${activeModel}）：${e.message}`);
+          done = true;
+        }
       }
-      await sleep(800);
-    } catch (e) {
-      failed++;
-      console.warn(`  ⚠️ ${p.title} 出題失敗：${e.message}`);
     }
   }
 
+  const activeModel = MODELS[Math.min(modelIdx, MODELS.length - 1)];
+  await saveBank(nextPages, activeModel);
   const totalQuestions = Object.values(nextPages).reduce((n, x) => n + (x.questions?.length || 0), 0);
-  const out = {
-    updatedAt: new Date().toISOString(),
-    model: MODEL,
-    pages: nextPages,
-  };
-  await fs.writeFile(path.join(OUT, 'quiz-bank.json'), JSON.stringify(out));
-  console.log(`\n✅ AI 題庫完成：本次新增 ${generated} 篇、沿用 ${reused} 篇、待補齊 ${skipped} 篇、失敗 ${failed} 篇（總題數 ${totalQuestions}，耗時 ${((Date.now() - t0) / 1000).toFixed(1)}s）`);
+  console.log(`\n✅ AI 題庫完成：本次新增 ${generated} 篇、沿用 ${reused} 篇、待下次補齊 ${skipped} 篇、失敗 ${failed} 篇（總題數 ${totalQuestions}，耗時 ${((Date.now() - t0) / 1000).toFixed(1)}s）`);
 }
 
 main().catch((e) => {

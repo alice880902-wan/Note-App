@@ -68,8 +68,8 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-helium' }}
           QUIZ_COLLECTIONS: ${{ vars.QUIZ_COLLECTIONS || '教科書筆記,Guidelines' }}
-          QUIZ_MAX_PAGES: ${{ inputs.quiz_max_pages || vars.QUIZ_MAX_PAGES || '10' }}
-          QUIZ_PER_PAGE: ${{ vars.QUIZ_PER_PAGE || '4' }}
+          QUIZ_MAX_PAGES: ${{ inputs.quiz_max_pages || vars.QUIZ_MAX_PAGES || '12' }}
+          QUIZ_PER_PAGE: ${{ vars.QUIZ_PER_PAGE || '8' }}
           QUIZ_FORCE: ${{ inputs.quiz_force && '1' || '' }}
           PREVIOUS_DATA_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/data
         run: npm run quiz:gen
