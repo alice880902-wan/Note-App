@@ -9,6 +9,7 @@ import {
   setCloudHooks, setReadStatus, srsStats,
 } from './store.js';
 import { initAuth, pushReadsCloud, pushSrsCloud, signInGoogle, signOutGoogle, subscribeUserSync } from './firebase.js';
+import { buildQuiz } from './lib/quiz.js';
 
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
@@ -21,6 +22,12 @@ let cards = [];
 let cleanup = [];
 let currentUser = null;
 let unsubSync = null;
+let authReady = false;
+let appLoaded = false;
+let listenersBound = false;
+
+const ALLOW_SET = new Set((config.authorizedEmails || []).map((e) => e.trim().toLowerCase()));
+const isAuthorizedUser = (user) => !!user?.email && ALLOW_SET.has(user.email.trim().toLowerCase());
 
 // ---------- 工具 ----------
 const rtf = new Intl.RelativeTimeFormat('zh-TW', { numeric: 'auto' });
@@ -116,7 +123,31 @@ function renderChrome(title, back) {
 }
 
 const CATEGORY_PROP = /^category$|分類/i;
+function groupPropOf(c) {
+  if (!c) return null;
+  if (/surgical technique/i.test(c.title || '')) {
+    const sp = (c.schema || []).find((s) => /手術類型/.test(s.name));
+    if (sp) return sp.name;
+    return '手術類型';
+  }
+  const cp = (c.schema || []).find((s) => CATEGORY_PROP.test(s.name));
+  if (cp) return cp.name;
+  return null;
+}
+function propValName(p, propName) {
+  if (!propName) return null;
+  const v = p?.props?.[propName]?.value;
+  if (!v) return null;
+  if (Array.isArray(v)) return v[0]?.name || null;
+  return typeof v === 'object' ? v.name : String(v);
+}
 function categoryOf(p) {
+  const c = idx?.collById.get(p?.cid);
+  const gp = groupPropOf(c);
+  if (gp) {
+    const val = propValName(p, gp);
+    if (val) return val;
+  }
   const entry = Object.entries(p.props || {}).find(([k, v]) => CATEGORY_PROP.test(k) && v?.value);
   if (!entry) return null;
   const v = entry[1].value;
@@ -129,15 +160,18 @@ function renderNavTree(sec, activeId) {
   const curPage = sec === 'p' ? idx?.pageById.get(activeId) : null;
   const curCid = sec === 'c' ? activeId : curPage?.cid;
   const activeCatParam = sec === 'c' ? route().q.get('cat') : null;
-  const curCat = curPage ? (categoryOf(curPage) || '未分類') : activeCatParam;
+  const curColl = curCid ? idx?.collById.get(curCid) : null;
+  const curGp = groupPropOf(curColl);
+  const curCat = curPage ? (propValName(curPage, curGp) || '未分類') : activeCatParam;
 
   return (idx?.collections || []).map((c) => {
     const ps = pagesIn(c.id);
     const isActiveColl = sec === 'c' && activeId === c.id && !activeCatParam;
     const isCollOpen = open[`c:${c.id}`] ?? (curCid === c.id);
+    const gp = groupPropOf(c);
 
-    // 依 Category 分組（只到第二層，點擊直接篩選該分類）
-    const hasCat = ps.some((p) => categoryOf(p));
+    // 依 Category（或 Surgical technique 的 手術類型）分組，只到第二層
+    const hasCat = gp && ps.some((p) => propValName(p, gp));
     if (!hasCat) {
       return `
         <div class="nav-group">
@@ -154,7 +188,7 @@ function renderNavTree(sec, activeId) {
 
     const groups = new Map();
     for (const p of ps) {
-      const cat = categoryOf(p) || '未分類';
+      const cat = propValName(p, gp) || '未分類';
       groups.set(cat, (groups.get(cat) || 0) + 1);
     }
     const childrenHtml = [...groups.entries()].map(([cat, count]) => {
@@ -275,8 +309,8 @@ function collectionView(cid, catParam = null) {
   const state = prefs.get(`coll:${cid}`, { sort: 'default', filters: {}, q: '' });
   state.q = '';
   if (catParam !== null) {
-    const catProp = c.schema.find((s) => CATEGORY_PROP.test(s.name))?.name || 'Category';
-    state.filters = { [catProp]: catParam === '未分類' ? '' : catParam };
+    const gp = groupPropOf(c) || 'Category';
+    state.filters = { [gp]: catParam === '未分類' ? '' : catParam };
   }
 
   // 可篩選的欄位：實際有被使用的 select / multi_select 選項
@@ -311,6 +345,7 @@ function collectionView(cid, catParam = null) {
           <option value="title">名稱</option>
           ${ps.some(importanceOf) ? '<option value="imp">重要度</option>' : ''}
         </select>
+        <a class="btn primary" href="#/quiz/c/${cid}">📝 章節出題測驗</a>
       </div>
       <div class="filter-group">
         <div class="lbl">閱讀進度</div>
@@ -445,7 +480,10 @@ async function pageView(pid, tab = 'read') {
   const hl = highlights(content.blocks);
   const myCards = cardsIn((k) => k.pid === pid);
   const usedColors = new Set();
-  walk(content.blocks, (b) => (b.rt || []).forEach((r) => isColored(r) && usedColors.add(r.col)));
+  walk(content.blocks, (b) => {
+    (b.rt || []).forEach((r) => isColored(r) && usedColors.add(r.col));
+    if (b.rows) b.rows.forEach((row) => row.forEach((cell) => cell.forEach((r) => isColored(r) && usedColors.add(r.col))));
+  });
   const legend = Object.entries(config.colorLegend).filter(([k]) => usedColors.has(k));
   const parent = p.parent && idx.pageById.get(p.parent);
 
@@ -478,11 +516,12 @@ async function pageView(pid, tab = 'read') {
           <button data-tab="read" class="${tab === 'read' ? 'on' : ''}">全文</button>
           <button data-tab="hl" class="${tab === 'hl' ? 'on' : ''}">重點 <span class="n">${hl.reduce((n, s) => n + s.items.length, 0)}</span></button>
           <button data-tab="cards" class="${tab === 'cards' ? 'on' : ''}">閃卡 <span class="n">${myCards.length}</span></button>
+          <button data-tab="quiz" class="${tab === 'quiz' ? 'on' : ''}">測驗</button>
         </div>
         <span class="sp"></span>
         ${tab === 'read' ? `<label class="switch" title="淡化一般文字，只留粗體與顏色標記"><input type="checkbox" id="focus-sw" ${focus ? 'checked' : ''}>重點模式</label>` : ''}
       </div>
-      ${legend.length && tab !== 'cards' ? `<div class="legend">${legend.map(([k, v]) => `<span><i class="b-${k}" style="background:var(--c-${k})"></i>${esc(v)}</span>`).join('')}</div>` : ''}
+      ${legend.length && (tab === 'read' || tab === 'hl') ? `<div class="legend">${legend.map(([k, v]) => `<span><i class="b-${k}" style="background:var(--c-${k})"></i>${esc(v)}</span>`).join('')}</div>` : ''}
 
       <div id="tab-body"></div>
     </article>
@@ -494,6 +533,7 @@ async function pageView(pid, tab = 'read') {
   if (tab === 'read') body.innerHTML = `<div class="prose">${renderBlocks(content.blocks)}</div>`;
   if (tab === 'hl') body.innerHTML = highlightsHtml(hl);
   if (tab === 'cards') body.innerHTML = cardListHtml(myCards, pid);
+  if (tab === 'quiz') renderQuizWidget(body, [{ page: p, blocks: content.blocks }], { backHref: `#/p/${pid}` });
 
   $('#read-seg').onclick = (e) => {
     const b = e.target.closest('button[data-st]');
@@ -876,8 +916,290 @@ function offline() {
   view.innerHTML = '<div class="empty"><div class="big">📡</div>目前離線，且這篇筆記還沒有快取<br><br><button class="btn" onclick="location.reload()">重試</button></div>';
 }
 
+// ---------- 章節出題測驗（單選 / 複選） ----------
+async function quizView(scope, id) {
+  let pages = [];
+  let title = '測驗';
+  let backHref = '#/';
+
+  if (scope === 'c') {
+    const c = idx.collById.get(id);
+    if (!c) return notFound();
+    pages = pagesIn(id);
+    title = `${c.title} · 章節測驗`;
+    backHref = `#/c/${id}`;
+  } else if (scope === 'p') {
+    const p = idx.pageById.get(id);
+    if (!p) return notFound();
+    pages = [p];
+    title = `${p.title} · 測驗`;
+    backHref = `#/p/${id}`;
+  } else {
+    return notFound();
+  }
+
+  setTitle(title);
+  renderChrome(title, backHref);
+  view.innerHTML = `<div class="quiz-wrap"><div class="crumbs"><a href="#/">首頁</a>${icon('chev')}<a href="${backHref}">返回</a></div><h1 class="h-display">${esc(title)}</h1><div id="quiz-host"><div class="card quiz-setup"><p class="muted" style="margin:0">正在載入章節內容以產生題目…</p></div></div></div>`;
+
+  // 若為資料庫，預設抓最多 15 篇（可快速出題不卡頓）
+  const sample = pages.length > 15 ? shuffle([...pages]).slice(0, 15) : pages;
+  const loaded = [];
+  for (const p of sample) {
+    try {
+      const content = await loadPage(p.id);
+      loaded.push({ page: p, blocks: content.blocks });
+    } catch { /* skip offline page */ }
+  }
+  const host = $('#quiz-host');
+  if (!host) return;
+  if (!loaded.length) {
+    host.innerHTML = `<div class="empty"><div class="big">📡</div>無法載入章節內容<br><br><a class="btn" href="${backHref}">返回</a></div>`;
+    return;
+  }
+  renderQuizWidget(host, loaded, { backHref });
+}
+
+function renderQuizWidget(container, sources, opts = {}) {
+  let mode = 'mixed';
+  let limit = 10;
+
+  const showSetup = () => {
+    const availAll = buildQuiz(sources, { mode: 'mixed', limit: Infinity });
+    const availSingle = availAll.filter((q) => q.type === 'single').length;
+    const availMulti = availAll.filter((q) => q.type === 'multi').length;
+    if (!availAll.length) {
+      container.innerHTML = `<div class="empty"><div class="big">📝</div>這篇內容目前較少，尚不足以自動產生選擇題。<br>請改用「重點」或「閃卡」複習。</div>`;
+      return;
+    }
+
+    container.innerHTML = `
+      <div class="card quiz-setup">
+        <div>
+          <b>章節自動出題測驗</b>
+          <div class="muted" style="font-size:13.5px;margin-top:4px">
+            可產生約 ${availAll.length} 題（單選 ${availSingle} 題 · 複選 ${availMulti} 題）
+          </div>
+        </div>
+        <div class="row">
+          <span class="lbl">題型</span>
+          <div class="segmented" id="qz-mode">
+            <button data-v="mixed" class="${mode === 'mixed' ? 'on' : ''}">混合</button>
+            <button data-v="single" class="${mode === 'single' ? 'on' : ''}">單選</button>
+            <button data-v="multi" class="${mode === 'multi' ? 'on' : ''}">複選</button>
+          </div>
+        </div>
+        <div class="row">
+          <span class="lbl">題數</span>
+          <div class="segmented" id="qz-limit">
+            ${[5, 10, 15].map((n) => `<button data-v="${n}" class="${limit === n ? 'on' : ''}">${n} 題</button>`).join('')}
+            <button data-v="999" class="${limit === 999 ? 'on' : ''}">全部</button>
+          </div>
+        </div>
+        <div class="quiz-actions">
+          <button class="btn primary" id="qz-start">開始測驗</button>
+        </div>
+      </div>`;
+    $('#qz-mode').onclick = (e) => {
+      const b = e.target.closest('button[data-v]');
+      if (!b) return;
+      mode = b.dataset.v;
+      $$('#qz-mode button').forEach((x) => x.classList.toggle('on', x.dataset.v === mode));
+    };
+    $('#qz-limit').onclick = (e) => {
+      const b = e.target.closest('button[data-v]');
+      if (!b) return;
+      limit = +b.dataset.v;
+      $$('#qz-limit button').forEach((x) => x.classList.toggle('on', +x.dataset.v === limit));
+    };
+    $('#qz-start').onclick = () => {
+      const qs = buildQuiz(sources, { mode, limit: limit === 999 ? Infinity : limit });
+      if (!qs.length) { toast('此題型目前沒有足夠題目，請改選「混合」'); return; }
+      runQuiz(qs);
+    };
+  };
+
+  const runQuiz = (qs) => {
+    let i = 0;
+    const records = []; // { q, chosen: number[], ok: boolean }
+
+    const renderQ = () => {
+      if (i >= qs.length) return showSummary();
+      const q = qs[i];
+      const chosen = new Set();
+      let submitted = false;
+      const isMulti = q.type === 'multi';
+
+      const drawInner = () => {
+        const correctSet = new Set(q.answer);
+        const ok = submitted && correctSet.size === chosen.size && [...correctSet].every((x) => chosen.has(x));
+
+        container.innerHTML = `
+          <div class="review-top">
+            <div class="progress"><i style="width:${(i / qs.length) * 100}%"></i></div>
+            <span class="review-count">${i + 1} / ${qs.length}</span>
+            <button class="icon-btn" id="qz-quit" aria-label="結束測驗">${icon('x')}</button>
+          </div>
+          <div class="card quiz-card">
+            <div class="quiz-meta">
+              <span class="quiz-type ${isMulti ? 'multi' : ''}">${isMulti ? '複選題' : esc(q.tag || '單選題')}</span>
+              <span>${esc(q.pageTitle)}${q.ctx && q.ctx !== q.pageTitle ? ` › ${esc(q.ctx)}` : ''}</span>
+            </div>
+            <p class="quiz-q">${esc(q.question)}</p>
+            <div class="quiz-opts">
+              ${q.options.map((opt, idxOpt) => {
+                const sel = chosen.has(idxOpt);
+                const isRight = correctSet.has(idxOpt);
+                let cls = isMulti ? 'multi' : '';
+                if (!submitted && sel) cls += ' selected';
+                if (submitted) {
+                  if (isRight && sel) cls += ' correct';
+                  else if (isRight && !sel) cls += ' missed';
+                  else if (!isRight && sel) cls += ' wrong';
+                }
+                const mark = submitted
+                  ? (isRight ? '✓' : sel ? '✕' : '')
+                  : (sel ? '✓' : '');
+                return `<button type="button" class="quiz-opt ${cls}" data-idx="${idxOpt}" ${submitted ? 'disabled' : ''}>
+                  <span class="mark-box">${mark}</span>
+                  <span>${esc(opt)}</span>
+                </button>`;
+              }).join('')}
+            </div>
+            ${submitted ? `
+              <div class="quiz-explain ${ok ? 'ok' : 'bad'}">
+                <b>${ok ? '✅ 答對了！' : '❌ 答錯了'}</b>\n${esc(q.explanation)}
+                <div style="margin-top:8px"><a class="lnk" href="#/p/${q.pid}" data-qz-jump="${esc(q.jumpId)}">回筆記查看原文 →</a></div>
+              </div>` : ''}
+            <div class="quiz-actions">
+              ${!submitted
+                ? `<button class="btn primary" id="qz-submit" ${chosen.size ? '' : 'disabled'}>送出答案</button>`
+                : `<button class="btn primary" id="qz-next">${i + 1 < qs.length ? '下一題' : '查看結果'}</button>`}
+            </div>
+          </div>`;
+
+        $('#qz-quit').onclick = showSetup;
+        $$('.quiz-opt', container).forEach((btn) => {
+          btn.onclick = () => {
+            if (submitted) return;
+            const idxOpt = +btn.dataset.idx;
+            if (isMulti) {
+              if (chosen.has(idxOpt)) chosen.delete(idxOpt);
+              else chosen.add(idxOpt);
+              drawInner();
+            } else {
+              chosen.clear();
+              chosen.add(idxOpt);
+              submitted = true;
+              const isOk = correctSet.size === chosen.size && [...correctSet].every((x) => chosen.has(x));
+              records.push({ q, chosen: [...chosen], ok: isOk });
+              drawInner();
+            }
+          };
+        });
+        const sub = $('#qz-submit');
+        if (sub) sub.onclick = () => {
+          if (!chosen.size) return;
+          submitted = true;
+          const isOk = correctSet.size === chosen.size && [...correctSet].every((x) => chosen.has(x));
+          records.push({ q, chosen: [...chosen], ok: isOk });
+          drawInner();
+        };
+        const nxt = $('#qz-next');
+        if (nxt) nxt.onclick = () => { i++; renderQ(); };
+        const jl = $('[data-qz-jump]', container);
+        if (jl) jl.onclick = () => sessionStorage.setItem('jump', jl.dataset.qzJump);
+      };
+      drawInner();
+    };
+
+    const showSummary = () => {
+      const right = records.filter((r) => r.ok).length;
+      const pct = records.length ? Math.round((right / records.length) * 100) : 0;
+      const wrongs = records.filter((r) => !r.ok);
+      container.innerHTML = `
+        <div class="card done-box" style="margin-bottom:16px">
+          <div class="big">${pct >= 80 ? '🎉' : pct >= 60 ? '👍' : '📖'}</div>
+          <h2 style="margin:8px 0 0">測驗完成！得分 ${pct} 分</h2>
+          <div class="stat-row">
+            <div><b>${right}</b>答對</div>
+            <div><b>${wrongs.length}</b>答錯</div>
+            <div><b>${records.length}</b>總題數</div>
+          </div>
+          <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap">
+            ${wrongs.length ? `<button class="btn" id="qz-retry-wrong">只重測錯題（${wrongs.length}）</button>` : ''}
+            <button class="btn primary" id="qz-again">重新出題</button>
+            ${opts.backHref ? `<a class="btn" href="${opts.backHref}">返回</a>` : ''}
+          </div>
+        </div>
+        ${wrongs.length ? `<h3 style="margin:18px 0 10px">錯題回顧</h3>` + wrongs.map((r) => `
+          <div class="card quiz-review-item">
+            <div class="qt">${esc(r.q.question)}</div>
+            <div class="qa">${esc(r.q.explanation)}</div>
+          </div>`).join('') : ''}`;
+      $('#qz-again').onclick = showSetup;
+      const rw = $('#qz-retry-wrong');
+      if (rw) rw.onclick = () => runQuiz(wrongs.map((r) => r.q));
+    };
+
+    renderQ();
+  };
+
+  showSetup();
+}
+
+// ---------- 強制登入與授權驗證畫面 ----------
+function renderAuthGate(state, email = '') {
+  document.body.classList.add('auth-locked');
+  if (state === 'loading') {
+    view.innerHTML = `
+      <div class="auth-card">
+        <img class="auth-icon" src="${BASE}icon.svg" alt="GU" />
+        <h1>筆記本</h1>
+        <p>正在驗證登入狀態…</p>
+      </div>`;
+    return;
+  }
+  if (state === 'denied') {
+    view.innerHTML = `
+      <div class="auth-card">
+        <img class="auth-icon" src="${BASE}icon.svg" alt="GU" />
+        <h1>無存取權限</h1>
+        <div class="auth-email">${esc(email)}</div>
+        <p>此帳號不在授權名單中，無法檢視筆記內容。請改用已授權的 Google 帳號登入。</p>
+        <button class="btn primary google" id="gate-switch">切換其他 Google 帳號</button>
+        <div class="auth-note"><button class="btn ghost" id="gate-logout">登出</button></div>
+      </div>`;
+    $('#gate-switch').onclick = async () => {
+      await signOutGoogle();
+      try { await signInGoogle(); } catch (e) { toast(e?.code === 'auth/popup-closed-by-user' ? '已取消登入' : `登入失敗：${e?.message || e}`); }
+    };
+    $('#gate-logout').onclick = () => signOutGoogle();
+    return;
+  }
+  // signed-out
+  view.innerHTML = `
+    <div class="auth-card">
+      <img class="auth-icon" src="${BASE}icon.svg" alt="GU" />
+      <h1>GU 筆記本</h1>
+      <p>本網站僅供授權醫師查閱。<br>請使用已授權的 Google 帳號登入以繼續。</p>
+      <button class="btn primary google" id="gate-login">使用 Google 帳號登入</button>
+      <div class="auth-note">登入後會自動跨裝置同步閱讀進度與測驗紀錄</div>
+    </div>`;
+  $('#gate-login').onclick = async () => {
+    try { await signInGoogle(); }
+    catch (e) { toast(e?.code === 'auth/popup-closed-by-user' ? '已取消登入' : `登入失敗：${e?.message || e}`); }
+  };
+}
+
 // ---------- Router ----------
 async function router() {
+  if (!authReady) return renderAuthGate('loading');
+  if (!currentUser) return renderAuthGate('signin');
+  if (!isAuthorizedUser(currentUser)) return renderAuthGate('denied', currentUser.email || '');
+  if (!appLoaded) return;
+
+  document.body.classList.remove('auth-locked');
   cleanup.forEach((f) => f());
   cleanup = [];
   chromeState = { title: null, back: null };
@@ -888,6 +1210,7 @@ async function router() {
   if (!a) homeView();
   else if (a === 'c') collectionView(b, q.get('cat'));
   else if (a === 'p') await pageView(b, c || 'read');
+  else if (a === 'quiz') await quizView(b, c);
   else if (a === 'review' && !b) reviewHome();
   else if (a === 'review') reviewSession(b, c);
   else if (a === 'search') searchView(q.get('q') || '');
@@ -896,70 +1219,94 @@ async function router() {
   view.focus({ preventScroll: true });
 }
 
-async function start() {
-  applyFontSize();
+async function ensureAppLoaded() {
+  if (appLoaded) return true;
   try {
     idx = await loadIndex();
   } catch (e) {
+    document.body.classList.remove('auth-locked');
     view.innerHTML = `<div class="empty"><div class="big">📭</div><b>還沒有同步資料</b><br>請先執行 <code>npm run sync</code>，或等待 GitHub Actions 完成第一次同步。<br><small class="muted">${esc(e.message)}</small></div>`;
     renderChrome();
-    return;
+    return false;
   }
   setRenderContext({
     base: BASE,
     pageTitle: (id) => { const p = idx.pageById.get(id); return p && { title: p.title, emoji: p.icon?.emoji }; },
   });
   try { cards = await loadCards(); } catch { cards = []; }
-  window.addEventListener('hashchange', router);
-  await router();
+  appLoaded = true;
+  if (!listenersBound) {
+    listenersBound = true;
+    window.addEventListener('hashchange', router);
+    addEventListener('scroll', () => $('#topbar').classList.toggle('scrolled', scrollY > 4), { passive: true });
+    addEventListener('keydown', (e) => {
+      if (e.key === '/' && !/input|textarea/i.test(document.activeElement.tagName) && isAuthorizedUser(currentUser)) {
+        e.preventDefault();
+        location.hash = '#/search';
+      }
+    });
+  }
+  return true;
+}
 
-  initAuth((user) => {
-    currentUser = user;
-    if (unsubSync) { unsubSync(); unsubSync = null; }
-    if (user) {
-      setCloudHooks({
-        onSrsSave: (d) => pushSrsCloud(user.uid, d),
-        onReadsSave: (d) => pushReadsCloud(user.uid, d),
-      });
-      let firstSrs = true;
-      let firstReads = true;
-      unsubSync = subscribeUserSync(user.uid, {
-        onSrs: (remote) => {
-          const changed = remote ? mergeSrsCloud(remote) : false;
-          if (firstSrs) {
-            firstSrs = false;
-            const local = getAllSrs();
-            if (Object.keys(local).length) pushSrsCloud(user.uid, local);
-          }
-          if (changed) renderChrome();
-        },
-        onReads: (remote) => {
-          const changed = remote ? mergeReadsCloud(remote) : false;
-          if (firstReads) {
-            firstReads = false;
-            const local = getAllReads();
-            if (Object.keys(local).length) pushReadsCloud(user.uid, local);
-          }
-          if (changed) router();
-        },
-      });
-    } else {
-      setCloudHooks({ onSrsSave: null, onReadsSave: null });
-      replaceReads({});
-    }
-    router();
-  });
-
-  // 頂欄捲動陰影
-  addEventListener('scroll', () => $('#topbar').classList.toggle('scrolled', scrollY > 4), { passive: true });
-  // 快捷鍵：/ 搜尋
-  addEventListener('keydown', (e) => {
-    if (e.key === '/' && !/input|textarea/i.test(document.activeElement.tagName)) { e.preventDefault(); location.hash = '#/search'; }
-  });
+async function start() {
+  applyFontSize();
+  renderAuthGate('loading');
 
   if ('serviceWorker' in navigator && import.meta.env.PROD) {
     navigator.serviceWorker.register(`${BASE}sw.js`).catch(() => {});
   }
+
+  initAuth(async (user) => {
+    authReady = true;
+    currentUser = user;
+    if (unsubSync) { unsubSync(); unsubSync = null; }
+
+    if (!user) {
+      setCloudHooks({ onSrsSave: null, onReadsSave: null });
+      replaceReads({});
+      renderAuthGate('signin');
+      return;
+    }
+
+    if (!isAuthorizedUser(user)) {
+      setCloudHooks({ onSrsSave: null, onReadsSave: null });
+      replaceReads({});
+      renderAuthGate('denied', user.email || '');
+      return;
+    }
+
+    const ok = await ensureAppLoaded();
+    if (!ok) return;
+
+    setCloudHooks({
+      onSrsSave: (d) => pushSrsCloud(user.uid, d),
+      onReadsSave: (d) => pushReadsCloud(user.uid, d),
+    });
+    let firstSrs = true;
+    let firstReads = true;
+    unsubSync = subscribeUserSync(user.uid, {
+      onSrs: (remote) => {
+        const changed = remote ? mergeSrsCloud(remote) : false;
+        if (firstSrs) {
+          firstSrs = false;
+          const local = getAllSrs();
+          if (Object.keys(local).length) pushSrsCloud(user.uid, local);
+        }
+        if (changed) renderChrome();
+      },
+      onReads: (remote) => {
+        const changed = remote ? mergeReadsCloud(remote) : false;
+        if (firstReads) {
+          firstReads = false;
+          const local = getAllReads();
+          if (Object.keys(local).length) pushReadsCloud(user.uid, local);
+        }
+        if (changed) router();
+      },
+    });
+    router();
+  });
 }
 
 start();

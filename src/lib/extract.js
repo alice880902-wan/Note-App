@@ -71,6 +71,21 @@ export function highlights(blocks = []) {
       if (b.rt?.length) cur.callouts.push({ id: b.id, rt: b.rt, icon: b.icon, type: b.type });
       return;
     }
+    if (b.type === 'table' && b.rows?.length) {
+      const start = b.header ? 1 : 0;
+      for (let ri = start; ri < b.rows.length; ri++) {
+        const row = b.rows[ri];
+        const rowSpans = [];
+        row.forEach((cell) => {
+          const sp = coloredSpans(cell);
+          if (sp.length) rowSpans.push(...sp);
+        });
+        if (!rowSpans.length) continue;
+        const lbl = plain(row[0]).replace(/\s+/g, ' ').trim();
+        cur.items.push({ id: `${b.id}`, label: lbl || null, parent: '表格', spans: rowSpans });
+      }
+      return;
+    }
     if (!hasRt(b) || anc.some((a) => a.type === 'callout')) return;
     const spans = coloredSpans(b.rt);
     if (!spans.length) return;

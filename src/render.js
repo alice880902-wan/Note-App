@@ -42,15 +42,46 @@ function labelled(list) {
   return `<span class="term">${esc(s.label)}：</span>${rt(s.rest)}`;
 }
 
+const PITFALL_HEADING = /高危決策陷阱|pitfalls/i;
+
 /** blocks → HTML（連續的清單項目會合併成 ul/ol） */
-export function blocks(list = []) {
+export function blocks(list = [], opts = {}) {
   let html = '';
+  let inPitfalls = !!opts.inPitfalls;
+  let pitfallLevel = opts.pitfallLevel ?? 9;
+
   for (let i = 0; i < list.length; i++) {
     const b = list[i];
-    if (b.type === 'bulleted_list_item' || b.type === 'numbered_list_item') {
+    if (/^heading_[123]$/.test(b.type)) {
+      const lvl = +b.type.slice(-1);
+      const txt = (b.rt || []).map((r) => r.t).join('');
+      if (PITFALL_HEADING.test(txt)) {
+        inPitfalls = true;
+        pitfallLevel = lvl;
+      } else if (lvl <= pitfallLevel) {
+        inPitfalls = false;
+        pitfallLevel = 9;
+      }
+    }
+
+    if (inPitfalls && (b.type === 'bulleted_list_item' || b.type === 'numbered_list_item')) {
+      let items = '';
+      while (i < list.length && (list[i].type === 'bulleted_list_item' || list[i].type === 'numbered_list_item')) {
+        items += listItem(list[i++], true);
+      }
+      i--;
+      html += `<ul class="pitfalls-list">${items}</ul>`;
+    } else if (inPitfalls && b.type === 'paragraph' && (b.rt?.some((r) => r.t.trim()) || b.children?.length)) {
+      let items = '';
+      while (i < list.length && list[i].type === 'paragraph' && (list[i].rt?.some((r) => r.t.trim()) || list[i].children?.length)) {
+        items += listItem(list[i++], true);
+      }
+      i--;
+      html += `<ul class="pitfalls-list">${items}</ul>`;
+    } else if (b.type === 'bulleted_list_item' || b.type === 'numbered_list_item') {
       const tag = b.type === 'bulleted_list_item' ? 'ul' : 'ol';
       let items = '';
-      while (i < list.length && list[i].type === b.type) items += listItem(list[i++]);
+      while (i < list.length && list[i].type === b.type) items += listItem(list[i++], false);
       i--;
       html += `<${tag}>${items}</${tag}>`;
     } else if (b.type === 'to_do') {
@@ -62,17 +93,17 @@ export function blocks(list = []) {
       i--;
       html += `<ul>${items}</ul>`;
     } else {
-      html += block(b);
+      html += block(b, { inPitfalls, pitfallLevel });
     }
   }
   return html;
 }
 
-function listItem(b) {
+function listItem(b, inPitfalls = false) {
   const s = splitLabel(b.rt);
-  const kids = b.children ? blocks(b.children) : '';
-  // 只有標籤、底下有子項 → 呈現為分組小標題
-  if (s && !s.rest.some((r) => r.t.trim()) && b.children?.length) {
+  const kids = b.children ? blocks(b.children, inPitfalls ? { inPitfalls: true, pitfallLevel: 9 } : {}) : '';
+  // 只有標籤、底下有子項 → 呈現為分組小標題（Pitfalls 區維持列點）
+  if (!inPitfalls && s && !s.rest.some((r) => r.t.trim()) && b.children?.length) {
     return `<li class="group" id="b-${b.id}"><div class="group-label">${esc(s.label)}</div>${kids}</li>`;
   }
   return `<li id="b-${b.id}">${labelled(b.rt)}${kids}</li>`;
