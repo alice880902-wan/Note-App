@@ -8,6 +8,7 @@ let index = null;
 const pageCache = new Map();
 let cardsP = null;
 let searchP = null;
+let quizBankP = null;
 
 async function getJSON(p) {
   // no-cache：每次都向伺服器確認是否有新版本（離線時由 Service Worker 回傳快取）
@@ -43,6 +44,15 @@ export function loadSearch() {
       .catch((e) => { searchP = null; throw e; });
   }
   return searchP;
+}
+
+export function loadQuizBank() {
+  if (!quizBankP) {
+    quizBankP = getJSON('quiz-bank.json')
+      .then((d) => (d && typeof d === 'object' ? d : { pages: {} }))
+      .catch(() => ({ pages: {} }));
+  }
+  return quizBankP;
 }
 
 // ---------- 雲端同步 hook ----------

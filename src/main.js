@@ -5,7 +5,7 @@ import { headings, highlights, plain, walk, isColored } from './lib/extract.js';
 import {
   BASE, cardState, clearMistakes, exportSrs, getAllNotes, getAllQuiz, getAllReads, getAllSrs,
   getBookmarks, getMemo, getMistakes, getQuizStats, getRead, getReadStatus, getRecentReads,
-  gradeCard, importSrs, isBookmarked, isDue, isNew, loadCards, loadIndex, loadPage, loadSearch,
+  gradeCard, importSrs, isBookmarked, isDue, isNew, loadCards, loadIndex, loadPage, loadQuizBank, loadSearch,
   mergeNotesCloud, mergeQuizCloud, mergeReadsCloud, mergeSrsCloud, prefs, readCounts,
   recordQuizResult, removeBookmark, removeMistake, replaceNotes, replaceQuiz, replaceReads,
   resetSrs, setCloudHooks, setMemo, setReadStatus, srsStats, toggleBookmark,
@@ -24,6 +24,7 @@ const IMPORTANCE_PROP = /重要/;
 
 let idx = null;
 let cards = [];
+let quizBank = { pages: {} };
 let cleanup = [];
 let currentUser = null;
 let unsubSync = null;
@@ -1121,7 +1122,10 @@ async function quizHome() {
             </span>
           </div>
           <div class="qp-list">
-            ${ps.map((p) => `<label class="qp-item" title="${esc(p.title)}"><input type="checkbox" value="${esc(p.id)}" ${savedSel.has(p.id) ? 'checked' : ''}><span>${esc(p.title)}</span></label>`).join('')}
+            ${ps.map((p) => {
+              const aiN = quizBank.pages?.[p.id]?.questions?.length || 0;
+              return `<label class="qp-item" title="${esc(p.title)}"><input type="checkbox" value="${esc(p.id)}" ${savedSel.has(p.id) ? 'checked' : ''}><span>${esc(p.title)}</span>${aiN ? `<em style="font-style:normal;font-size:10.5px;padding:1px 5px;border-radius:4px;background:var(--bg-blue);color:var(--c-blue);flex:none;margin-left:auto">AI ${aiN}</em>` : ''}</label>`;
+            }).join('')}
           </div>
         </div>`;
     }).join('') || '<div class="empty"><div class="big">🔍</div>找不到符合的章節</div>';
@@ -1325,6 +1329,7 @@ async function quizView(scope, id) {
 
 function renderQuizWidget(container, sources, opts = {}) {
   let mode = 'mixed';
+  let source = 'all'; // 'all' | 'ai' | 'rule'
   let limit = 10;
 
   const showSetup = () => {
@@ -1332,7 +1337,10 @@ function renderQuizWidget(container, sources, opts = {}) {
       if (opts.backHref) location.hash = opts.backHref;
       return;
     }
-    const availAll = buildQuiz(sources, { mode: 'mixed', limit: Infinity });
+    const aiAll = sources.flatMap((s) => quizBank.pages?.[s.page.id]?.questions || []);
+    const ruleAll = buildQuiz(sources, { mode: 'mixed', limit: Infinity });
+    const hasAi = aiAll.length > 0;
+    const availAll = [...aiAll, ...ruleAll];
     const availSingle = availAll.filter((q) => q.type === 'single').length;
     const availMulti = availAll.filter((q) => q.type === 'multi').length;
     if (!availAll.length) {
@@ -1343,11 +1351,20 @@ function renderQuizWidget(container, sources, opts = {}) {
     container.innerHTML = `
       <div class="card quiz-setup">
         <div>
-          <b>章節自動出題測驗</b>
+          <b>章節出題測驗</b>
           <div class="muted" style="font-size:13.5px;margin-top:4px">
-            可產生約 ${availAll.length} 題（單選 ${availSingle} 題 · 複選 ${availMulti} 題）
+            可產生 ${availAll.length} 題（單選 ${availSingle} · 複選 ${availMulti}${hasAi ? ` · 含 AI 臨床情境 ${aiAll.length} 題` : ''}）
           </div>
         </div>
+        ${hasAi ? `
+        <div class="row">
+          <span class="lbl">題源</span>
+          <div class="segmented" id="qz-src">
+            <button data-v="all" class="${source === 'all' ? 'on' : ''}">全部</button>
+            <button data-v="ai" class="${source === 'ai' ? 'on' : ''}">AI 情境題（${aiAll.length}）</button>
+            <button data-v="rule" class="${source === 'rule' ? 'on' : ''}">重點規則題</button>
+          </div>
+        </div>` : ''}
         <div class="row">
           <span class="lbl">題型</span>
           <div class="segmented" id="qz-mode">
@@ -1367,6 +1384,13 @@ function renderQuizWidget(container, sources, opts = {}) {
           <button class="btn primary" id="qz-start">開始測驗</button>
         </div>
       </div>`;
+    const srcSeg = $('#qz-src');
+    if (srcSeg) srcSeg.onclick = (e) => {
+      const b = e.target.closest('button[data-v]');
+      if (!b) return;
+      source = b.dataset.v;
+      $$('#qz-src button').forEach((x) => x.classList.toggle('on', x.dataset.v === source));
+    };
     $('#qz-mode').onclick = (e) => {
       const b = e.target.closest('button[data-v]');
       if (!b) return;
@@ -1380,8 +1404,12 @@ function renderQuizWidget(container, sources, opts = {}) {
       $$('#qz-limit button').forEach((x) => x.classList.toggle('on', +x.dataset.v === limit));
     };
     $('#qz-start').onclick = () => {
-      const qs = buildQuiz(sources, { mode, limit: limit === 999 ? Infinity : limit });
-      if (!qs.length) { toast('此題型目前沒有足夠題目，請改選「混合」'); return; }
+      const filterType = (q) => mode === 'mixed' || q.type === mode;
+      const aiPool = source === 'rule' ? [] : shuffle([...aiAll]).filter(filterType);
+      const rulePool = source === 'ai' ? [] : buildQuiz(sources, { mode, limit: Infinity });
+      const combined = source === 'all' ? shuffle([...aiPool, ...rulePool]) : (source === 'ai' ? aiPool : rulePool);
+      const qs = limit === 999 ? combined : combined.slice(0, limit);
+      if (!qs.length) { toast('此條件目前沒有足夠題目，請調整題源或題型'); return; }
       runQuiz(qs);
     };
   };
@@ -1625,6 +1653,7 @@ async function ensureAppLoaded() {
     pageTitle: (id) => { const p = idx.pageById.get(id); return p && { title: p.title, emoji: p.icon?.emoji }; },
   });
   try { cards = await loadCards(); } catch { cards = []; }
+  try { quizBank = await loadQuizBank(); } catch { quizBank = { pages: {} }; }
   appLoaded = true;
   if (!listenersBound) {
     listenersBound = true;

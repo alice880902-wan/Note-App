@@ -11,6 +11,14 @@ on:
         description: '完整重新同步（忽略快取）'
         type: boolean
         default: false
+      quiz_force:
+        description: '強制重新產生 AI 臨床情境題（忽略快取）'
+        type: boolean
+        default: false
+      quiz_max_pages:
+        description: '本次最多產生 AI 題庫的章節數（預設 20）'
+        type: string
+        default: '20'
   push:
     branches: [main]
 
@@ -52,6 +60,18 @@ jobs:
             export FULL_SYNC=1
           fi
           npm run sync
+
+      - name: 預先產生 AI 臨床情境題庫（需設定 GEMINI_API_KEY）
+        continue-on-error: true
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-helium' }}
+          QUIZ_COLLECTIONS: ${{ vars.QUIZ_COLLECTIONS || '教科書筆記,Guidelines' }}
+          QUIZ_MAX_PAGES: ${{ inputs.quiz_max_pages || vars.QUIZ_MAX_PAGES || '20' }}
+          QUIZ_PER_PAGE: ${{ vars.QUIZ_PER_PAGE || '4' }}
+          QUIZ_FORCE: ${{ inputs.quiz_force && '1' || '' }}
+          PREVIOUS_DATA_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/data
+        run: npm run quiz:gen
 
       - run: npm run build
 

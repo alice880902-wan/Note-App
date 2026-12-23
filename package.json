@@ -6,6 +6,7 @@
   "description": "把 Notion 筆記變成可在電腦與手機閱讀、複習的 App（自動同步）",
   "scripts": {
     "sync": "node scripts/sync-notion.mjs",
+    "quiz:gen": "node scripts/generate-quiz-bank.mjs",
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview"
@@ -14,6 +15,7 @@
     "vite": "^8.4.4"
   },
   "dependencies": {
+    "@google/genai": "^3.12.0",
     "firebase": "^13.5.1"
   }
 }
