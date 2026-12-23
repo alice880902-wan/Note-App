@@ -4,6 +4,10 @@ const BASE = import.meta.env.BASE_URL || './';
 export const dataUrl = (p) => `${BASE}data/${p}`;
 export { BASE };
 
+function safeSet(key, value) {
+  try { localStorage.setItem(key, value); } catch { /* 略過無痕模式或空間已滿 */ }
+}
+
 let index = null;
 const pageCache = new Map();
 let cardsP = null;
@@ -66,7 +70,7 @@ const INTERVALS = [0, 1, 3, 7, 16, 35, 75]; // 盒子 0..6 對應的天數
 
 let srs = (() => { try { return JSON.parse(localStorage.getItem(KEY)) || {}; } catch { return {}; } })();
 const save = (push = true) => {
-  localStorage.setItem(KEY, JSON.stringify(srs));
+  safeSet(KEY, JSON.stringify(srs));
   if (push && cloudHooks.onSrsSave) cloudHooks.onSrsSave(srs);
 };
 
@@ -138,7 +142,7 @@ let reads = (() => {
 })();
 
 const saveReads = (push = true) => {
-  localStorage.setItem(READS_KEY, JSON.stringify(reads));
+  safeSet(READS_KEY, JSON.stringify(reads));
   if (push && cloudHooks.onReadsSave) cloudHooks.onReadsSave(reads);
 };
 
@@ -212,7 +216,7 @@ let quizData = (() => {
   return { stats: {}, mistakes: {} };
 })();
 const saveQuiz = (push = true) => {
-  localStorage.setItem(QUIZ_KEY, JSON.stringify(quizData));
+  safeSet(QUIZ_KEY, JSON.stringify(quizData));
   if (push && cloudHooks.onQuizSave) cloudHooks.onQuizSave(quizData);
 };
 
@@ -302,7 +306,7 @@ let notesData = (() => {
   return { bookmarks: {}, memos: {} };
 })();
 const saveNotes = (push = true) => {
-  localStorage.setItem(NOTES_KEY, JSON.stringify(notesData));
+  safeSet(NOTES_KEY, JSON.stringify(notesData));
   if (push && cloudHooks.onNotesSave) cloudHooks.onNotesSave(notesData);
 };
 
@@ -372,5 +376,5 @@ export function replaceNotes(next) {
 // ---------- 偏好設定 ----------
 export const prefs = {
   get(k, d) { try { const v = localStorage.getItem(`pref:${k}`); return v == null ? d : JSON.parse(v); } catch { return d; } },
-  set(k, v) { localStorage.setItem(`pref:${k}`, JSON.stringify(v)); },
+  set(k, v) { safeSet(`pref:${k}`, JSON.stringify(v)); },
 };

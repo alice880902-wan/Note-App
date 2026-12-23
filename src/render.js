@@ -4,6 +4,13 @@ import { splitLabel } from './lib/extract.js';
 export const esc = (s = '') =>
   String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 
+export function safeUrl(u = '') {
+  const s = String(u || '').trim();
+  if (!s) return '';
+  if (/^(https?:|mailto:|#|\.\/|\/)/i.test(s)) return s;
+  return '';
+}
+
 let ctx = { pageTitle: () => null, base: './' };
 export function setRenderContext(c) { ctx = { ...ctx, ...c }; }
 
@@ -25,12 +32,12 @@ function span(r) {
     if (r.col.endsWith('_background')) h = `<span class="b-${r.col.replace('_background', '')}">${h}</span>`;
     else h = `<span class="c-${r.col}${r.b ? ' mark' : ''}">${h}</span>`;
   }
-  if (r.page) h = `<a class="lnk" href="#/p/${r.page}">${h}</a>`;
+  if (r.page) h = `<a class="lnk" href="#/p/${esc(r.page)}">${h}</a>`;
   else if (r.href) {
     const internal = r.href.match(/^\/([0-9a-f]{32})/);
-    h = internal
-      ? `<a class="lnk" href="#/p/${internal[1]}">${h}</a>`
-      : `<a class="lnk" href="${esc(r.href)}" target="_blank" rel="noopener">${h}</a>`;
+    const clean = safeUrl(r.href);
+    if (internal) h = `<a class="lnk" href="#/p/${internal[1]}">${h}</a>`;
+    else if (clean) h = `<a class="lnk" href="${esc(clean)}" target="_blank" rel="noopener noreferrer">${h}</a>`;
   }
   return h;
 }

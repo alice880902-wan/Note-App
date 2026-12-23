@@ -123,7 +123,8 @@ async function generateForPage(page, text, collTitle, modelName) {
 
   const rawText = interaction.output_text;
   if (!rawText) throw new Error('Gemini 回傳空白內容');
-  const parsed = JSON.parse(rawText);
+  const cleaned = rawText.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
+  const parsed = JSON.parse(cleaned);
   const list = Array.isArray(parsed?.questions) ? parsed.questions : [];
 
   return list

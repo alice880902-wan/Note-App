@@ -1,7 +1,9 @@
 // Service Worker：離線也能閱讀
 //  - 筆記資料（data/*.json）：網路優先，失敗時用快取 → 永遠拿到最新同步內容
-//  - 其他檔案（程式、字型、圖片）：快取優先，背景更新
-const CACHE = 'notes-v1';
+//  - 帶 ?t= 的更新檢查請求：直接走網路，避免快取無限膨脹
+//  - Google 字型：快取優先
+//  - 其他檔案（程式、圖片）：stale-while-revalidate
+const CACHE = 'notes-v2';
 
 self.addEventListener('install', (e) => {
   self.skipWaiting();
@@ -23,7 +25,12 @@ self.addEventListener('fetch', (e) => {
   const isFont = /fonts\.(googleapis|gstatic)\.com$/.test(url.hostname);
   if (!sameOrigin && !isFont) return;
 
-  if (sameOrigin && url.pathname.includes('/data/') && url.pathname.endsWith('.json')) {
+  // 忽略版本檢查的 cache-busting 請求（避免寫入無限筆快取）
+  if (sameOrigin && url.searchParams.has('t')) return;
+
+  if (isFont) {
+    e.respondWith(cacheFirst(req));
+  } else if (sameOrigin && url.pathname.includes('/data/') && url.pathname.endsWith('.json')) {
     e.respondWith(networkFirst(req));
   } else if (req.mode === 'navigate') {
     e.respondWith(networkFirst(req, './index.html'));
@@ -31,6 +38,15 @@ self.addEventListener('fetch', (e) => {
     e.respondWith(staleWhileRevalidate(req));
   }
 });
+
+async function cacheFirst(req) {
+  const cache = await caches.open(CACHE);
+  const hit = await cache.match(req);
+  if (hit) return hit;
+  const res = await fetch(req);
+  if (res.ok || res.type === 'opaque') cache.put(req, res.clone());
+  return res;
+}
 
 async function networkFirst(req, fallback) {
   const cache = await caches.open(CACHE);

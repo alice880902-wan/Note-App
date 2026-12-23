@@ -4,11 +4,11 @@ import { blocks as renderBlocks, esc, icon, rt, setRenderContext } from './rende
 import { headings, highlights, plain, walk, isColored } from './lib/extract.js';
 import {
   BASE, cardState, clearMistakes, exportSrs, getAllNotes, getAllQuiz, getAllReads, getAllSrs,
-  getBookmarks, getMemo, getMistakes, getQuizStats, getRead, getReadStatus, getRecentReads,
+  getBookmarks, getMemo, getMistakes, getReadStatus, getRecentReads,
   gradeCard, importSrs, isBookmarked, isDue, isNew, loadCards, loadIndex, loadPage, loadQuizBank, loadSearch,
   mergeNotesCloud, mergeQuizCloud, mergeReadsCloud, mergeSrsCloud, prefs, readCounts,
   recordQuizResult, removeBookmark, removeMistake, replaceNotes, replaceQuiz, replaceReads,
-  resetSrs, setCloudHooks, setMemo, setReadStatus, srsStats, toggleBookmark,
+  resetSrs, setCloudHooks, setMemo, setReadStatus, toggleBookmark,
 } from './store.js';
 import {
   initAuth, pushNotesCloud, pushQuizCloud, pushReadsCloud, pushSrsCloud,
@@ -68,13 +68,26 @@ function currentTheme() {
   if (t) return t;
   return matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
 }
+function syncThemeColor() {
+  const color = currentTheme() === 'dark' ? '#10141e' : '#f0f2f5';
+  $$('meta[name="theme-color"]').forEach((m) => { m.content = color; });
+}
+function authErrorMsg(e) {
+  const code = e?.code || '';
+  if (code === 'auth/popup-closed-by-user') return '已取消登入';
+  if (code === 'auth/popup-blocked') return '瀏覽器阻擋了登入視窗，請允許彈出視窗或改用 Safari / Chrome 開啟';
+  if (code === 'auth/network-request-failed') return '網路連線失敗，請檢查網路後重試';
+  if (code === 'auth/unauthorized-domain') return '此網址尚未加入 Google 登入授權網域';
+  return `登入失敗：${e?.message || e}`;
+}
 function setTheme(t) {
-  if (t === 'system') { delete document.documentElement.dataset.theme; localStorage.removeItem('theme'); }
-  else { document.documentElement.dataset.theme = t; localStorage.setItem('theme', t); }
+  if (t === 'system') { delete document.documentElement.dataset.theme; try { localStorage.removeItem('theme'); } catch {} }
+  else { document.documentElement.dataset.theme = t; try { localStorage.setItem('theme', t); } catch {} }
+  syncThemeColor();
   renderChrome();
 }
 const toggleTheme = () => setTheme(currentTheme() === 'dark' ? 'light' : 'dark');
-function applyFontSize() { document.documentElement.style.fontSize = prefs.get('font', 'md') === 'lg' ? '112.5%' : ''; $('#app').dataset.font = prefs.get('font', 'md'); }
+function applyFontSize() { document.documentElement.style.fontSize = prefs.get('font', 'md') === 'lg' ? '112.5%' : ''; $('#app').dataset.font = prefs.get('font', 'md'); syncThemeColor(); }
 
 // ---------- 外框：側欄 / 頂欄 / 分頁列 ----------
 function route() {
@@ -355,6 +368,15 @@ function collectionView(cid, catParam = null) {
       return { name: s.name, options };
     })
     .filter((g) => g.options.length > 1);
+
+  // 清除 Notion 已刪除或更名的舊篩選條件，避免卡在空畫面
+  const validByGroup = new Map(groups.map((g) => [g.name, new Set(g.options.map((o) => o.name))]));
+  validByGroup.set('__read', new Set(['unread', 'reading', 'done']));
+  for (const [k, v] of Object.entries(state.filters || {})) {
+    if (v && (!validByGroup.has(k) || !validByGroup.get(k).has(v))) {
+      delete state.filters[k];
+    }
+  }
 
   const rCounts = readCounts(ps);
   view.innerHTML = `
@@ -927,6 +949,7 @@ function searchView(q0 = '') {
   const hasFilter = () => !!(sfColl?.value || sfCat?.value || sfYear?.value || sfSoc?.value);
   let t;
   input.oninput = () => { clearTimeout(t); t = setTimeout(run, 120); };
+  cleanup.push(() => clearTimeout(t));
   [sfColl, sfCat, sfYear, sfSoc].forEach((el) => { if (el) el.onchange = run; });
 
   function run() {
@@ -1036,7 +1059,7 @@ function settingsView() {
   const si = $('#signin-btn');
   if (si) si.onclick = async () => {
     try { await signInGoogle(); toast('已登入並開始同步'); }
-    catch (e) { toast(e?.code === 'auth/popup-closed-by-user' ? '已取消登入' : `登入失敗：${e?.message || e}`); }
+    catch (e) { toast(authErrorMsg(e)); }
   };
   const so = $('#signout-btn');
   if (so) so.onclick = async () => { await signOutGoogle(); toast('已登出'); };
@@ -1571,7 +1594,7 @@ function renderAuthGate(state, email = '') {
       </div>`;
     $('#gate-switch').onclick = async () => {
       await signOutGoogle();
-      try { await signInGoogle(); } catch (e) { toast(e?.code === 'auth/popup-closed-by-user' ? '已取消登入' : `登入失敗：${e?.message || e}`); }
+      try { await signInGoogle(); } catch (e) { toast(authErrorMsg(e)); }
     };
     $('#gate-logout').onclick = () => signOutGoogle();
     return;
@@ -1587,7 +1610,7 @@ function renderAuthGate(state, email = '') {
     </div>`;
   $('#gate-login').onclick = async () => {
     try { await signInGoogle(); }
-    catch (e) { toast(e?.code === 'auth/popup-closed-by-user' ? '已取消登入' : `登入失敗：${e?.message || e}`); }
+    catch (e) { toast(authErrorMsg(e)); }
   };
 }
 
@@ -1627,7 +1650,7 @@ async function checkForUpdates() {
     const r = await fetch(`${BASE}data/index.json?t=${Date.now()}`, { cache: 'no-store' });
     if (!r.ok) return;
     const latest = await r.json();
-    if (latest?.syncedAt && latest.syncedAt > idx.syncedAt) {
+    if (latest?.syncedAt && Date.parse(latest.syncedAt) > Date.parse(idx.syncedAt)) {
       updateToastShown = true;
       const el = document.createElement('div');
       el.className = 'toast toast-update';
