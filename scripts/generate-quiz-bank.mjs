@@ -32,8 +32,15 @@ if (!API_KEY) {
   process.exit(0);
 }
 
-const ai = new GoogleGenAI({ apiKey: API_KEY });
+const ai = new GoogleGenAI({ apiKey: API_KEY, httpOptions: { timeout: 90_000 } });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const withTimeout = (promise, ms, label) => {
+  let timer;
+  return Promise.race([
+    promise.finally(() => clearTimeout(timer)),
+    new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`${label} 逾時（>${ms / 1000}s）`)), ms); }),
+  ]);
+};
 
 const QUIZ_SCHEMA = {
   type: 'object',
@@ -95,16 +102,20 @@ async function generateForPage(page, text, collTitle) {
     snippet,
   ].join('\n');
 
-  const interaction = await ai.interactions.create({
-    model: MODEL,
-    input: prompt,
-    store: false,
-    response_format: {
-      type: 'text',
-      mime_type: 'application/json',
-      schema: QUIZ_SCHEMA,
-    },
-  });
+  const interaction = await withTimeout(
+    ai.interactions.create({
+      model: MODEL,
+      input: prompt,
+      store: false,
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: QUIZ_SCHEMA,
+      },
+    }),
+    90_000,
+    page.title,
+  );
 
   const rawText = interaction.output_text;
   if (!rawText) throw new Error('Gemini 回傳空白內容');
