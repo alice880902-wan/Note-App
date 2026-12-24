@@ -1,0 +1,45 @@
+name: Weekly Routine Check
+
+on:
+  # 每週一 09:00（台灣時間，UTC 01:00）自動執行健康檢查
+  schedule:
+    - cron: '0 1 * * 1'
+  # 也可在 GitHub Actions 頁面手動觸發
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+
+      - name: 語法檢查 (scripts & src)
+        run: |
+          for f in scripts/*.mjs src/*.js src/lib/*.js; do
+            if [ -f "$f" ]; then
+              node --check "$f"
+            fi
+          done
+          echo "語法檢查通過" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 檢查套件安全性 (npm audit)
+        run: |
+          echo "### 套件安全性檢查" >> "$GITHUB_STEP_SUMMARY"
+          npm audit --omit=dev --audit-level=high >> "$GITHUB_STEP_SUMMARY" 2>&1 || true
+
+      - name: 建置驗證 (npm run build)
+        run: |
+          npm run build
+          echo "### 建置結果" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Vite build 通過" >> "$GITHUB_STEP_SUMMARY"
+          ls -lh dist/assets/ >> "$GITHUB_STEP_SUMMARY"
