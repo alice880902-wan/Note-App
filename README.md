@@ -23,12 +23,17 @@
 在 Notion 打開「**各種筆記**」頁面 → 右上角 **⋯** → **Connections** → 找到剛建立的 Integration 加入。
 底下的資料庫和頁面會自動一起分享。
 
-### 3. 把 Secret 存到 GitHub
+### 3. 把 Secrets 存到 GitHub 與 Firestore
 
 GitHub 專案 → **Settings** → **Secrets and variables** → **Actions** → **New repository secret**
 
-- Name：`NOTION_TOKEN`
-- Secret：貼上剛剛複製的 Secret
+- `NOTION_TOKEN`：貼上剛剛複製的 Notion Internal Integration Secret
+- `DATA_ENCRYPTION_KEY`：32-byte 隨機金鑰的 base64 字串（例如以 `openssl rand -base64 32` 產生）
+
+同時在 Firebase Console（資料庫 `note-app-db`）：
+
+1. 部署最新的 `firestore.rules`（僅白名單帳號可讀 `appConfig/dataKey`，禁止寫入）。
+2. 建立文件 `appConfig/dataKey`，欄位：`key`（string，與 `DATA_ENCRYPTION_KEY` 相同）、`version`（number，設為 `1`）。
 
 ### 4. 執行第一次同步
 
@@ -40,31 +45,34 @@ GitHub 專案 → **Actions** → **Sync Notion & Deploy** → **Run workflow**�
 ## 🔄 同步怎麼運作
 
 ```
-Notion ──(每 2 小時 / 手動)──▶ GitHub Actions ──▶ scripts/sync-notion.mjs ──▶ JSON ──▶ Vite build ──▶ GitHub Pages
+Notion ──(每 2 小時 / 手動)──▶ GitHub Actions ──▶ scripts/sync-notion.mjs (AES-256-GCM) ──▶ .enc 密文 ──▶ Vite build ──▶ GitHub Pages
 ```
 
-- 只會重新抓「上次同步後有編輯過」的頁面，其他直接沿用；每週日做一次完整同步
+- 只會重新抓「上次同步後有編輯過」的頁面（由上一版密文解密比對），其他直接沿用；每週日做一次完整同步
 - 想馬上看到更新：App 的「設定 → 立即同步」，或到 Actions 頁按 **Run workflow**
 - 想同步其他頁面：在 GitHub **Settings → Variables** 新增 `NOTION_ROOT_IDS`，填入頁面 ID（逗號分隔），並記得把頁面分享給 Integration
 
-> ⚠️ 專案和網站都是**公開**的，任何拿到網址的人都看得到筆記內容。
+> 🔒 所有部署到 GitHub Pages 的筆記資料與圖片皆以 **AES-256-GCM（每檔獨立隨機 IV）** 加密為 `.enc` 密文；解密金鑰僅存放於 Firestore `appConfig/dataKey`，只有通過 `firestore.rules` 白名單驗證的 Google 帳號登入後才可讀取解密。
 
 ## 🛠 本機開發
 
 ```bash
 npm install
-NOTION_TOKEN=ntn_xxx npm run sync   # 抓資料到 public/data/
-npm run dev                         # http://localhost:5173
+NOTION_TOKEN=ntn_xxx DATA_ENCRYPTION_KEY=<base64-32-byte-key> npm run sync   # 抓取並加密資料到 public/data/
+npm run dev                                                                  # http://localhost:5173
 ```
 
 | 檔案 | 用途 |
 | --- | --- |
-| `scripts/sync-notion.mjs` | 從 Notion API 抓資料、下載圖片、產生 JSON |
+| `scripts/sync-notion.mjs` | 從 Notion API 抓資料、下載圖片、以 AES-256-GCM 加密輸出 `.enc` |
+| `scripts/generate-quiz-bank.mjs` | 以 Gemini 產生臨床情境題庫並加密輸出 `quiz-bank.enc` |
+| `src/lib/crypto.js` | Node / 瀏覽器共用的 AES-256-GCM 加解密格式與 WebCrypto 實作 |
+| `src/lib/keyCache.js` | 登入後於 IndexedDB 快取不可匯出 `CryptoKey` 支援離線閱讀（登出清除） |
 | `src/lib/extract.js` | 目錄、重點、閃卡、搜尋文字的擷取規則（同步與前端共用） |
-| `src/render.js` | Notion 區塊 → HTML |
-| `src/main.js` | 頁面路由與所有畫面 |
-| `src/config.js` | 顏色圖例文字、每次新卡數量等設定 |
-| `public/sw.js` | 離線快取 |
+| `src/render.js` | Notion 區塊 → HTML（加密圖片掛載為解密後 Blob URL） |
+| `src/main.js` | 頁面路由、登入授權、金鑰取得與所有畫面 |
+| `src/config.js` | 顏色圖例文字、授權白名單、每次新卡數量等設定 |
+| `public/sw.js` | 離線快取（僅快取 `.enc` 密文，升級快取版本自動清掉舊明文） |
 
 ## ✍️ 在 Notion 怎麼寫，App 效果最好
 

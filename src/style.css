@@ -482,6 +482,8 @@ a.card:active { transform: translateY(0); }
 .prose pre code { background: none; padding: 0; color: inherit; }
 .prose figure { margin: 1.4em 0; }
 .prose figure img { border-radius: 10px; display: block; margin: 0 auto; box-shadow: var(--shadow-sm); }
+.prose figure img.enc-img.loading { min-height: 120px; width: 100%; max-width: 480px; background: var(--surface-2, rgba(128, 128, 128, 0.12)); }
+.prose figure img.enc-img.error { padding: 14px; font-size: 13px; color: var(--ink-3); background: var(--surface-2, rgba(128, 128, 128, 0.08)); }
 .prose figcaption { text-align: center; font-size: 13px; color: var(--ink-3); margin-top: 6px; }
 .prose .todo { list-style: none; margin-left: -1.35em; display: flex; gap: 8px; }
 .prose .todo.done > span { text-decoration: line-through; color: var(--ink-3); }

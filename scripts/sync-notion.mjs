@@ -1,21 +1,26 @@
 #!/usr/bin/env node
-// 從 Notion API 抓取筆記，輸出成 App 使用的 JSON 到 public/data/
+// 從 Notion API 抓取筆記，以 AES-256-GCM 加密後輸出到 public/data/（全數為 .enc 密文檔）
 //
 // 環境變數：
-//   NOTION_TOKEN       Notion Integration 的 Internal Integration Secret（必填）
-//   NOTION_ROOT_IDS    要同步的根頁面 ID，逗號分隔（預設：「各種筆記」）
-//   PREVIOUS_DATA_URL  上一次部署的資料網址（例如 https://xxx.github.io/Note-App/data）
-//                      沒變動的頁面直接沿用，可大幅減少 API 呼叫
-//   FULL_SYNC=1        忽略快取，全部重新抓取
+//   NOTION_TOKEN               Notion Integration 的 Internal Integration Secret（必填）
+//   DATA_ENCRYPTION_KEY        32-byte AES-256 金鑰的 base64 字串（必填；缺少時直接失敗，絕不回退明文）
+//   DATA_ENCRYPTION_KEY_VERSION 金鑰版本號 1..255（選填，預設 1，對應 Firestore appConfig/dataKey.version）
+//   NOTION_ROOT_IDS            要同步的根頁面 ID，逗號分隔（預設：「各種筆記」）
+//   PREVIOUS_DATA_URL          上一次部署的加密資料網址（例如 https://xxx.github.io/Note-App/data）
+//                              只讀取上一版 .enc 密文並以 DATA_ENCRYPTION_KEY 解密比對，不依賴公開明文
+//   FULL_SYNC=1                忽略快取，全部重新抓取
 
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { flashcards, headings, highlights, pageText, plain } from '../src/lib/extract.js';
+import { decryptBytes, decryptJSON, encryptBytes, encryptJSON, importDataKey } from '../src/lib/crypto.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const OUT = path.resolve(__dirname, '../public/data');
 const TOKEN = process.env.NOTION_TOKEN;
+const ENC_KEY_B64 = process.env.DATA_ENCRYPTION_KEY;
+const KEY_VERSION = Number(process.env.DATA_ENCRYPTION_KEY_VERSION || '1');
 const ROOT_IDS = (process.env.NOTION_ROOT_IDS || '41efd252c8ea80e189d0d7fb27806dc8')
   .split(',').map((s) => s.trim()).filter(Boolean);
 const PREV = (process.env.PREVIOUS_DATA_URL || '').replace(/\/$/, '');
@@ -23,6 +28,14 @@ const FULL = process.env.FULL_SYNC === '1' || process.env.FULL_SYNC === 'true';
 
 if (!TOKEN) {
   console.error('❌ 缺少 NOTION_TOKEN。請參考 README 建立 Notion Integration。');
+  process.exit(1);
+}
+if (!ENC_KEY_B64 || !ENC_KEY_B64.trim()) {
+  console.error('❌ 缺少 DATA_ENCRYPTION_KEY（32-byte 金鑰的 base64 字串）。絕不回退成明文輸出，請設定 secret 後再執行。');
+  process.exit(1);
+}
+if (!Number.isInteger(KEY_VERSION) || KEY_VERSION < 1 || KEY_VERSION > 255) {
+  console.error(`❌ DATA_ENCRYPTION_KEY_VERSION 無效：${process.env.DATA_ENCRYPTION_KEY_VERSION}（須為 1..255 整數）`);
   process.exit(1);
 }
 
@@ -119,7 +132,7 @@ function fileUrl(f, id) {
   if (f.type === 'external') return f.external.url;
   if (f.type === 'file') {
     const ext = (new URL(f.file.url).pathname.match(/\.(png|jpe?g|gif|webp|svg|avif)$/i) || [, 'png'])[1];
-    const name = `img/${normId(id)}.${ext.toLowerCase()}`;
+    const name = `img/${normId(id)}.${ext.toLowerCase()}.enc`;
     assets.push({ url: f.file.url, file: name });
     return `data/${name}`;
   }
@@ -249,26 +262,49 @@ async function block(b, found) {
   return o;
 }
 
-// ---------- 上一次的資料（增量同步） ----------
-async function loadPrev(rel) {
+// ---------- 上一次的加密資料（增量同步，只讀 .enc 密文並以 secret 金鑰解密） ----------
+async function loadPrevRaw(rel) {
   try {
     if (PREV) {
       const r = await fetch(`${PREV}/${rel}`);
       if (!r.ok) return null;
-      return rel.endsWith('.json') ? r.json() : Buffer.from(await r.arrayBuffer());
+      return new Uint8Array(await r.arrayBuffer());
     }
-    const buf = await fs.readFile(path.join(OUT, rel));
-    return rel.endsWith('.json') ? JSON.parse(buf) : buf;
+    return new Uint8Array(await fs.readFile(path.join(OUT, rel)));
   } catch { return null; }
+}
+
+async function loadPrevJson(rel, cryptoKey) {
+  const raw = await loadPrevRaw(rel);
+  if (!raw) return null;
+  try {
+    const { data } = await decryptJSON(raw, cryptoKey);
+    return data;
+  } catch {
+    return null;
+  }
+}
+
+async function loadPrevPlainAsset(rel, cryptoKey) {
+  const raw = await loadPrevRaw(rel);
+  if (!raw) return null;
+  try {
+    const { plain: plainBuf } = await decryptBytes(raw, cryptoKey);
+    return plainBuf;
+  } catch {
+    return null;
+  }
 }
 
 // ---------- 主流程 ----------
 async function main() {
   const t0 = Date.now();
-  const prevIndex = FULL ? null : await loadPrev('index.json');
+  const cryptoKey = await importDataKey(ENC_KEY_B64, { usages: ['encrypt', 'decrypt'] });
+  const encOpts = { keyVersion: KEY_VERSION };
+
+  const prevIndex = FULL ? null : await loadPrevJson('index.enc', cryptoKey);
   const prevEdited = new Map((prevIndex?.pages || []).map((p) => [p.id, p]));
-  const prevPageFiles = new Map(); // 若 OUT 會被清空，先讀出沿用的頁面
-  console.log(prevIndex ? `♻️  找到上次資料（${prevIndex.pages.length} 頁），只更新有變動的頁面` : '🆕 完整同步');
+  console.log(prevIndex ? `♻️  找到上次加密資料（${prevIndex.pages.length} 頁），只更新有變動的頁面` : '🆕 完整同步（未找到可用密文快取或強制完整同步）');
 
   const collections = [];
   const pageMeta = new Map(); // id -> meta（含 cid、props 等）
@@ -332,6 +368,7 @@ async function main() {
   await fs.mkdir(path.join(OUT, 'img'), { recursive: true });
   const allCards = [];
   const search = [];
+  const keepImages = new Set();
   let fetched = 0; let reused = 0;
 
   for (let qi = 0; qi < pageQueue.length; qi++) {
@@ -341,20 +378,28 @@ async function main() {
     let content = null;
 
     if (prev && prev.lastEdited === meta.lastEdited) {
-      content = prevPageFiles.get(id) || (await loadPrev(`pages/${id}.json`));
+      content = await loadPrevJson(`pages/${id}.enc`, cryptoKey);
       if (content) {
-        // 沿用的頁面：一併沿用其圖片
+        // 沿用的頁面：驗證並沿用其加密圖片（以新 IV 重新寫入，確保金鑰一致）
+        let assetsOk = true;
         for (const f of content.assets || []) {
-          try { await fs.access(path.join(OUT, f)); } catch {
-            const buf = await loadPrev(f);
-            if (buf) await fs.writeFile(path.join(OUT, f), buf);
+          if (!f.endsWith('.enc')) { assetsOk = false; break; }
+          const outPath = path.join(OUT, f);
+          const prevImgPlain = await loadPrevPlainAsset(f, cryptoKey);
+          if (!prevImgPlain) { assetsOk = false; break; }
+          const encImg = await encryptBytes(prevImgPlain, cryptoKey, encOpts);
+          await fs.writeFile(outPath, encImg);
+        }
+        if (!assetsOk) {
+          content = null;
+        } else {
+          for (const f of content.assets || []) keepImages.add(path.basename(f));
+          // 沿用頁面中的子頁面仍需加入佇列
+          for (const sub of content.subpages || []) {
+            if (!pageMeta.has(sub)) addPage(await notion('GET', `/pages/${sub}`), meta.cid, id);
           }
+          reused++;
         }
-        // 沿用頁面中的子頁面仍需加入佇列
-        for (const sub of content.subpages || []) {
-          if (!pageMeta.has(sub)) addPage(await notion('GET', `/pages/${sub}`), meta.cid, id);
-        }
-        reused++;
       }
     }
 
@@ -363,13 +408,20 @@ async function main() {
       const before = assets.length;
       const bl = await blocks(id, found);
       const mine = assets.slice(before);
-      content = { id, blocks: bl, assets: mine.map((a) => a.file), subpages: found.pages };
+      const savedAssets = [];
       for (const a of mine) {
         try {
           const r = await fetch(a.url);
-          if (r.ok) await fs.writeFile(path.join(OUT, a.file), Buffer.from(await r.arrayBuffer()));
+          if (r.ok) {
+            const imgPlain = new Uint8Array(await r.arrayBuffer());
+            const encImg = await encryptBytes(imgPlain, cryptoKey, encOpts);
+            await fs.writeFile(path.join(OUT, a.file), encImg);
+            savedAssets.push(a.file);
+            keepImages.add(path.basename(a.file));
+          }
         } catch (e) { console.warn(`  ⚠️ 圖片下載失敗 ${a.file}: ${e.message}`); }
       }
+      content = { id, blocks: bl, assets: savedAssets, subpages: found.pages };
       for (const sub of found.pages) {
         if (!pageMeta.has(sub)) addPage(await notion('GET', `/pages/${sub}`), meta.cid, id);
       }
@@ -378,7 +430,10 @@ async function main() {
       console.log(`  ✏️  ${meta.title}`);
     }
 
-    await fs.writeFile(path.join(OUT, 'pages', `${id}.json`), JSON.stringify(content));
+    await fs.writeFile(
+      path.join(OUT, 'pages', `${id}.enc`),
+      await encryptJSON(content, cryptoKey, encOpts),
+    );
     const cards = flashcards(meta, content.blocks);
     allCards.push(...cards);
     meta.toc = headings(content.blocks).filter((h) => h.level <= 2).map((h) => h.text);
@@ -389,24 +444,32 @@ async function main() {
     search.push({ id, text: [meta.title, ...Object.values(meta.props).map(propText), pageText(content.blocks)].join('\n') });
   }
 
-  // 3. 輸出
+  // 3. 輸出加密資料檔
   const index = {
     syncedAt: new Date().toISOString(),
     roots,
     collections,
     pages: [...pageMeta.values()],
   };
-  await fs.writeFile(path.join(OUT, 'index.json'), JSON.stringify(index));
-  await fs.writeFile(path.join(OUT, 'cards.json'), JSON.stringify(allCards));
-  await fs.writeFile(path.join(OUT, 'search.json'), JSON.stringify(search));
+  await fs.writeFile(path.join(OUT, 'index.enc'), await encryptJSON(index, cryptoKey, encOpts));
+  await fs.writeFile(path.join(OUT, 'cards.enc'), await encryptJSON(allCards, cryptoKey, encOpts));
+  await fs.writeFile(path.join(OUT, 'search.enc'), await encryptJSON(search, cryptoKey, encOpts));
 
-  // 清掉已不存在的頁面檔
-  const keep = new Set([...pageMeta.keys()].map((id) => `${id}.json`));
+  // 4. 清除已不存在的頁面檔、圖片檔，以及任何舊版明文（非 .enc）檔案
+  const keepPages = new Set([...pageMeta.keys()].map((id) => `${id}.enc`));
   for (const f of await fs.readdir(path.join(OUT, 'pages'))) {
-    if (!keep.has(f)) await fs.unlink(path.join(OUT, 'pages', f));
+    if (!keepPages.has(f)) await fs.unlink(path.join(OUT, 'pages', f));
+  }
+  for (const f of await fs.readdir(path.join(OUT, 'img'))) {
+    if (!keepImages.has(f)) await fs.unlink(path.join(OUT, 'img', f));
+  }
+  for (const entry of await fs.readdir(OUT, { withFileTypes: true })) {
+    if (entry.isFile() && !entry.name.endsWith('.enc')) {
+      await fs.unlink(path.join(OUT, entry.name));
+    }
   }
 
-  console.log(`\n✅ 完成：${pageMeta.size} 頁（更新 ${fetched}、沿用 ${reused}），${allCards.length} 張閃卡，API 呼叫 ${calls} 次，耗時 ${((Date.now() - t0) / 1000).toFixed(1)}s`);
+  console.log(`\n✅ 完成（AES-256-GCM 加密，keyVersion=${KEY_VERSION}）：${pageMeta.size} 頁（更新 ${fetched}、沿用 ${reused}），${allCards.length} 張閃卡，API 呼叫 ${calls} 次，耗時 ${((Date.now() - t0) / 1000).toFixed(1)}s`);
 }
 
 function propText(p) {

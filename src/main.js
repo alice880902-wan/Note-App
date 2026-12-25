@@ -2,16 +2,19 @@ import './style.css';
 import { config } from './config.js';
 import { blocks as renderBlocks, esc, icon, rt, setRenderContext } from './render.js';
 import { headings, highlights, plain, walk, isColored } from './lib/extract.js';
+import { importDataKey } from './lib/crypto.js';
+import { loadCachedDataKey, saveCachedDataKey } from './lib/keyCache.js';
 import {
-  BASE, cardState, clearMistakes, exportSrs, getAllNotes, getAllQuiz, getAllReads, getAllSrs,
-  getBookmarks, getMemo, getMistakes, getReadStatus, getRecentReads,
-  gradeCard, importSrs, isBookmarked, isDue, isNew, loadCards, loadIndex, loadPage, loadQuizBank, loadSearch,
+  BASE, cardState, clearDataCaches, clearDataKey, clearMistakes, exportSrs, fetchLatestIndexMeta,
+  getAllNotes, getAllQuiz, getAllReads, getAllSrs, getBookmarks, getCachedImageUrl, getMemo,
+  getMistakes, getReadStatus, getRecentReads, gradeCard, hasDataKey, importSrs, isBookmarked,
+  isDue, isNew, loadCards, loadEncryptedImage, loadIndex, loadPage, loadQuizBank, loadSearch,
   mergeNotesCloud, mergeQuizCloud, mergeReadsCloud, mergeSrsCloud, prefs, readCounts,
   recordQuizResult, removeBookmark, removeMistake, replaceNotes, replaceQuiz, replaceReads,
-  resetSrs, setCloudHooks, setMemo, setReadStatus, toggleBookmark,
+  resetSrs, setCloudHooks, setDataKey, setKeyRefreshHandler, setMemo, setReadStatus, toggleBookmark,
 } from './store.js';
 import {
-  initAuth, pushNotesCloud, pushQuizCloud, pushReadsCloud, pushSrsCloud,
+  fetchDataKeyDoc, initAuth, pushNotesCloud, pushQuizCloud, pushReadsCloud, pushSrsCloud,
   signInGoogle, signOutGoogle, subscribeUserSync,
 } from './firebase.js';
 import { buildQuiz } from './lib/quiz.js';
@@ -31,9 +34,32 @@ let unsubSync = null;
 let authReady = false;
 let appLoaded = false;
 let listenersBound = false;
+let authSeq = 0;
 
 const ALLOW_SET = new Set((config.authorizedEmails || []).map((e) => e.trim().toLowerCase()));
 const isAuthorizedUser = (user) => !!user?.email && ALLOW_SET.has(user.email.trim().toLowerCase());
+
+/** 將容器內的加密圖片（img[data-enc-src]）非同步解密並掛載為 Blob URL */
+function hydrateEncryptedImages(container = view) {
+  if (!container || !hasDataKey()) return;
+  const imgs = $$('img[data-enc-src]', container);
+  for (const img of imgs) {
+    const encPath = img.dataset.encSrc;
+    if (!encPath || img.getAttribute('src')?.startsWith('blob:')) continue;
+    loadEncryptedImage(encPath)
+      .then((blobUrl) => {
+        if (!img.isConnected) return;
+        img.src = blobUrl;
+        img.classList.remove('loading', 'error');
+      })
+      .catch(() => {
+        if (!img.isConnected) return;
+        img.classList.remove('loading');
+        img.classList.add('error');
+        if (!img.alt) img.alt = '圖片載入失敗';
+      });
+  }
+}
 
 // ---------- 工具 ----------
 const rtf = new Intl.RelativeTimeFormat('zh-TW', { numeric: 'auto' });
@@ -611,9 +637,9 @@ async function pageView(pid, tab = 'read') {
   ${toc.length > 2 && tab === 'read' ? `<button class="fab" id="toc-fab" aria-label="目錄">${icon('list')}</button>` : ''}`;
 
   const body = $('#tab-body');
-  if (tab === 'read') body.innerHTML = `<div class="prose">${renderBlocks(content.blocks)}</div>`;
+  if (tab === 'read') { body.innerHTML = `<div class="prose">${renderBlocks(content.blocks)}</div>`; hydrateEncryptedImages(body); }
   if (tab === 'hl') body.innerHTML = highlightsHtml(hl);
-  if (tab === 'cards') body.innerHTML = cardListHtml(myCards, pid);
+  if (tab === 'cards') { body.innerHTML = cardListHtml(myCards, pid); hydrateEncryptedImages(body); }
   if (tab === 'quiz') renderQuizWidget(body, [{ page: p, blocks: content.blocks }], { backHref: `#/p/${pid}` });
 
   // 書籤切換
@@ -861,6 +887,7 @@ function reviewSession(scope, id) {
         <div class="kbd-hint">空白鍵翻面 · 1 / 2 / 3 評分</div>
       </div>`;
     const flash = $('#flash');
+    hydrateEncryptedImages(view);
     flash.onclick = (e) => { if (e.target.closest('a')) return; flip(); };
     $('#grade').onclick = (e) => { const b = e.target.closest('button'); if (b) grade(+b.dataset.g); };
     const jl = $('[data-jump-card]');
@@ -1062,7 +1089,12 @@ function settingsView() {
     catch (e) { toast(authErrorMsg(e)); }
   };
   const so = $('#signout-btn');
-  if (so) so.onclick = async () => { await signOutGoogle(); toast('已登出'); };
+  if (so) so.onclick = async () => {
+    await clearDataKey();
+    clearDataCaches();
+    await signOutGoogle();
+    toast('已登出並清除本機解密金鑰');
+  };
   $('#theme-seg').onclick = (e) => { const b = e.target.closest('button'); if (b) { setTheme(b.dataset.v); settingsView(); } };
   $('#font-seg').onclick = (e) => { const b = e.target.closest('button'); if (b) { prefs.set('font', b.dataset.v); applyFontSize(); settingsView(); } };
   $('#reload').onclick = () => location.reload();
@@ -1645,11 +1677,9 @@ async function router() {
 
 let updateToastShown = false;
 async function checkForUpdates() {
-  if (!idx || updateToastShown) return;
+  if (!idx || updateToastShown || !hasDataKey()) return;
   try {
-    const r = await fetch(`${BASE}data/index.json?t=${Date.now()}`, { cache: 'no-store' });
-    if (!r.ok) return;
-    const latest = await r.json();
+    const latest = await fetchLatestIndexMeta();
     if (latest?.syncedAt && Date.parse(latest.syncedAt) > Date.parse(idx.syncedAt)) {
       updateToastShown = true;
       const el = document.createElement('div');
@@ -1661,22 +1691,138 @@ async function checkForUpdates() {
   } catch {}
 }
 
-async function ensureAppLoaded() {
+async function fetchFreshKeyFromFirestore(user) {
+  const { key, version } = await fetchDataKeyDoc();
+  const cryptoKey = await importDataKey(key, { usages: ['decrypt'], extractable: false });
+  await saveCachedDataKey(user.uid, cryptoKey, version);
+  setDataKey(cryptoKey, { version, uid: user.uid });
+  return { cryptoKey, version };
+}
+
+async function acquireDataKey(user) {
+  const cached = await loadCachedDataKey(user.uid);
+  // 離線且本機已有該帳號快取金鑰時直接使用，不等待 Firestore 連線逾時
+  if (cached && typeof navigator !== 'undefined' && navigator.onLine === false) {
+    setDataKey(cached.cryptoKey, { version: cached.version, uid: user.uid });
+    return { source: 'cache', version: cached.version };
+  }
+  try {
+    const onlineFetch = fetchFreshKeyFromFirestore(user);
+    const res = cached
+      ? await Promise.race([
+          onlineFetch,
+          new Promise((_, reject) => setTimeout(
+            () => reject(Object.assign(new Error('連線逾時'), { code: 'unavailable' })),
+            5000,
+          )),
+        ])
+      : await onlineFetch;
+    return { source: 'firestore', version: res.version };
+  } catch (err) {
+    const code = err?.code || '';
+    // 權限被拒（例如非白名單帳號或 Firestore 規則未開放）：絕不回退快取並立即清除
+    if (code === 'permission-denied' || code === 'unauthenticated') {
+      await clearDataKey();
+      throw err;
+    }
+    // 網路不可用／離線且本機已有快取金鑰：回退本機金鑰支援離線閱讀
+    if (cached && (code === 'unavailable' || code === 'failed-precondition' || /offline|network|timeout|逾時/i.test(err?.message || ''))) {
+      setDataKey(cached.cryptoKey, { version: cached.version, uid: user.uid });
+      return { source: 'cache', version: cached.version };
+    }
+    throw err;
+  }
+}
+
+function renderKeyError(title, detail) {
+  document.body.classList.add('auth-locked');
+  view.innerHTML = `
+    <div class="auth-card">
+      <img class="auth-icon" src="${BASE}icon.svg" alt="GU" />
+      <h1>${esc(title)}</h1>
+      <p>${esc(detail)}</p>
+      <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap;margin-top:12px">
+        <button class="btn primary" id="key-retry">重新嘗試</button>
+        <button class="btn ghost" id="key-logout">登出</button>
+      </div>
+    </div>`;
+  $('#key-retry').onclick = () => location.reload();
+  $('#key-logout').onclick = async () => {
+    await clearDataKey();
+    clearDataCaches();
+    await signOutGoogle();
+  };
+}
+
+async function resetSessionState() {
+  setCloudHooks({ onSrsSave: null, onReadsSave: null, onQuizSave: null, onNotesSave: null });
+  setKeyRefreshHandler(null);
+  await clearDataKey();
+  clearDataCaches();
+  replaceReads({});
+  replaceQuiz({});
+  replaceNotes({});
+  appLoaded = false;
+  idx = null;
+  cards = [];
+  quizBank = { pages: {} };
+  updateToastShown = false;
+  $('#sidebar').innerHTML = '';
+  $('#topbar').innerHTML = '';
+  $('#tabbar').innerHTML = '';
+  closeSheet();
+}
+
+async function ensureAppLoaded(user, seq) {
   if (appLoaded) return true;
+  try {
+    await acquireDataKey(user);
+  } catch (e) {
+    if (seq !== authSeq) return false;
+    const code = e?.code || '';
+    if (code === 'permission-denied' || code === 'unauthenticated') {
+      renderKeyError('無法讀取解密金鑰', '目前帳號無權限讀取 Firestore 解密金鑰（請確認帳號位於白名單且已部署最新 firestore.rules）。');
+    } else if (code === 'data-key/not-found' || code === 'data-key/invalid') {
+      renderKeyError('尚未設定解密金鑰', 'Firestore 尚未完成 appConfig/dataKey 金鑰文件設定，請聯絡管理員完成設置後再試。');
+    } else if (code === 'unavailable' || /offline|network|failed to get document/i.test(e?.message || '')) {
+      renderKeyError('目前無法連線', '目前離線且本機尚未快取解密金鑰。請先於有網路時登入一次，之後即可離線閱讀。');
+    } else {
+      renderKeyError('解密金鑰載入失敗', e?.message || String(e));
+    }
+    return false;
+  }
+  if (seq !== authSeq) return false;
+
+  setKeyRefreshHandler(async () => {
+    if (!currentUser || !isAuthorizedUser(currentUser)) return false;
+    await fetchFreshKeyFromFirestore(currentUser);
+    return true;
+  });
+
   try {
     idx = await loadIndex();
   } catch (e) {
+    if (seq !== authSeq) return false;
+    if (e?.code === 'data-key/decrypt-failed') {
+      renderKeyError('資料解密失敗', '無法使用目前金鑰解密筆記資料，請確認 Firestore appConfig/dataKey 與 GitHub Secret DATA_ENCRYPTION_KEY 一致。');
+      return false;
+    }
     document.body.classList.remove('auth-locked');
-    view.innerHTML = `<div class="empty"><div class="big">📭</div><b>還沒有同步資料</b><br>請先執行 <code>npm run sync</code>，或等待 GitHub Actions 完成第一次同步。<br><small class="muted">${esc(e.message)}</small></div>`;
+    view.innerHTML = `<div class="empty"><div class="big">📭</div><b>還沒有同步資料</b><br>請先設定 <code>DATA_ENCRYPTION_KEY</code> 並執行 <code>npm run sync</code>，或等待 GitHub Actions 完成第一次加密同步。<br><small class="muted">${esc(e.message)}</small></div>`;
     renderChrome();
     return false;
   }
+  if (seq !== authSeq) return false;
+
   setRenderContext({
     base: BASE,
     pageTitle: (id) => { const p = idx.pageById.get(id); return p && { title: p.title, emoji: p.icon?.emoji }; },
+    resolveImage: getCachedImageUrl,
   });
   try { cards = await loadCards(); } catch { cards = []; }
   try { quizBank = await loadQuizBank(); } catch { quizBank = { pages: {} }; }
+  if (seq !== authSeq) return false;
+
   appLoaded = true;
   if (!listenersBound) {
     listenersBound = true;
@@ -1705,31 +1851,37 @@ async function start() {
     navigator.serviceWorker.register(`${BASE}sw.js`).catch(() => {});
   }
 
+  let lastUid = null;
   initAuth(async (user) => {
+    const seq = ++authSeq;
     authReady = true;
     currentUser = user;
     if (unsubSync) { unsubSync(); unsubSync = null; }
 
     if (!user) {
-      setCloudHooks({ onSrsSave: null, onReadsSave: null, onQuizSave: null, onNotesSave: null });
-      replaceReads({});
-      replaceQuiz({});
-      replaceNotes({});
+      lastUid = null;
+      await resetSessionState();
+      if (seq !== authSeq) return;
       renderAuthGate('signin');
       return;
     }
 
     if (!isAuthorizedUser(user)) {
-      setCloudHooks({ onSrsSave: null, onReadsSave: null, onQuizSave: null, onNotesSave: null });
-      replaceReads({});
-      replaceQuiz({});
-      replaceNotes({});
+      lastUid = null;
+      await resetSessionState();
+      if (seq !== authSeq) return;
       renderAuthGate('denied', user.email || '');
       return;
     }
 
-    const ok = await ensureAppLoaded();
-    if (!ok) return;
+    if (lastUid && lastUid !== user.uid) {
+      await resetSessionState();
+      if (seq !== authSeq) return;
+    }
+    lastUid = user.uid;
+
+    const ok = await ensureAppLoaded(user, seq);
+    if (!ok || seq !== authSeq) return;
 
     setCloudHooks({
       onSrsSave: (d) => pushSrsCloud(user.uid, d),

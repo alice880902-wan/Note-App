@@ -44,28 +44,42 @@ jobs:
 
       - run: npm ci
 
-      - name: 從 Notion 同步筆記
+      - name: 檢查必要 Secrets（含加密金鑰）
         env:
           NOTION_TOKEN: ${{ secrets.NOTION_TOKEN }}
-          NOTION_ROOT_IDS: ${{ vars.NOTION_ROOT_IDS }}
-          PREVIOUS_DATA_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/data
-          FULL_SYNC: ${{ inputs.full_sync && '1' || '' }}
+          DATA_ENCRYPTION_KEY: ${{ secrets.DATA_ENCRYPTION_KEY }}
         run: |
           if [ -z "$NOTION_TOKEN" ]; then
             echo "::error::尚未設定 NOTION_TOKEN。請到 Settings → Secrets and variables → Actions 新增。"
             exit 1
           fi
+          if [ -z "$DATA_ENCRYPTION_KEY" ]; then
+            echo "::error::尚未設定 DATA_ENCRYPTION_KEY。請到 Settings → Secrets and variables → Actions 新增（32-byte AES-256 金鑰的 base64 字串）。絕不回退成明文部署。"
+            exit 1
+          fi
+
+      - name: 從 Notion 同步並加密筆記
+        env:
+          NOTION_TOKEN: ${{ secrets.NOTION_TOKEN }}
+          DATA_ENCRYPTION_KEY: ${{ secrets.DATA_ENCRYPTION_KEY }}
+          DATA_ENCRYPTION_KEY_VERSION: ${{ vars.DATA_ENCRYPTION_KEY_VERSION || '1' }}
+          NOTION_ROOT_IDS: ${{ vars.NOTION_ROOT_IDS }}
+          PREVIOUS_DATA_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/data
+          FULL_SYNC: ${{ inputs.full_sync && '1' || '' }}
+        run: |
           # 每週日第一次排程做完整同步，避免漏掉任何變動
           if [ "${{ github.event_name }}" = "schedule" ] && [ "$(date -u +%u)" = "7" ] && [ "$(date -u +%H)" -lt 2 ]; then
             export FULL_SYNC=1
           fi
           npm run sync
 
-      - name: 預先產生 AI 臨床情境題庫（需設定 GEMINI_API_KEY）
+      - name: 預先產生 AI 臨床情境題庫（需設定 GEMINI_API_KEY，產出加密）
         continue-on-error: true
         timeout-minutes: 15
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          DATA_ENCRYPTION_KEY: ${{ secrets.DATA_ENCRYPTION_KEY }}
+          DATA_ENCRYPTION_KEY_VERSION: ${{ vars.DATA_ENCRYPTION_KEY_VERSION || '1' }}
           GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-helium' }}
           GEMINI_MODELS: ${{ vars.GEMINI_MODELS || 'gemini-helium,gemini-3.5-flash-lite' }}
           QUIZ_COLLECTIONS: ${{ vars.QUIZ_COLLECTIONS || '教科書筆記,Guidelines' }}
@@ -76,6 +90,19 @@ jobs:
         run: npm run quiz:gen
 
       - run: npm run build
+
+      - name: 驗證部署產出全數為密文（禁止殘留明文資料檔）
+        run: |
+          if [ ! -f dist/data/index.enc ]; then
+            echo "::error::缺少加密後的 dist/data/index.enc，中止部署。"
+            exit 1
+          fi
+          BAD=$(find dist/data -type f ! -name '*.enc')
+          if [ -n "$BAD" ]; then
+            echo "::error::偵測到未加密資料檔，中止部署："
+            echo "$BAD"
+            exit 1
+          fi
 
       - uses: actions/upload-pages-artifact@v3
         with:
