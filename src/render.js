@@ -11,7 +11,7 @@ export function safeUrl(u = '') {
   return '';
 }
 
-let ctx = { pageTitle: () => null, base: './' };
+let ctx = { pageTitle: () => null, base: './', resolveImage: () => null };
 export function setRenderContext(c) { ctx = { ...ctx, ...c }; }
 
 /** rich text → HTML */
@@ -146,8 +146,17 @@ function block(b) {
     case 'divider':
       return '<hr>';
     case 'image': {
-      const src = b.url?.startsWith('data/') ? ctx.base + b.url : b.url;
-      return `<figure ${id}><img src="${esc(src)}" loading="lazy" alt="${esc(b.caption?.map((r) => r.t).join('') || '')}">${b.caption?.length ? `<figcaption>${rt(b.caption)}</figcaption>` : ''}</figure>`;
+      const alt = b.caption?.map((r) => r.t).join('') || '';
+      if (b.url?.startsWith('data/')) {
+        const resolved = ctx.resolveImage?.(b.url);
+        const imgTag = resolved
+          ? `<img src="${esc(resolved)}" data-enc-src="${esc(b.url)}" loading="lazy" alt="${esc(alt)}">`
+          : `<img data-enc-src="${esc(b.url)}" class="enc-img loading" alt="${esc(alt)}">`;
+        return `<figure ${id}>${imgTag}${b.caption?.length ? `<figcaption>${rt(b.caption)}</figcaption>` : ''}</figure>`;
+      }
+      const clean = safeUrl(b.url);
+      if (!clean) return '';
+      return `<figure ${id}><img src="${esc(clean)}" loading="lazy" alt="${esc(alt)}">${b.caption?.length ? `<figcaption>${rt(b.caption)}</figcaption>` : ''}</figure>`;
     }
     case 'link':
       return `<a class="bookmark" href="${esc(b.url)}" target="_blank" rel="noopener">${icon('link')}<span>${b.caption?.length ? rt(b.caption) : esc(b.url)}</span></a>`;

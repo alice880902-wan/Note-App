@@ -1,24 +1,29 @@
 #!/usr/bin/env node
-// 使用 Gemini API 預先產生各章節「臨床情境題」題庫，存成 public/data/quiz-bank.json
+// 使用 Gemini API 預先產生各章節「臨床情境題」題庫，以 AES-256-GCM 加密存成 public/data/quiz-bank.enc
 //
 // 環境變數：
-//   GEMINI_API_KEY     Gemini API Key（必填）
-//   GEMINI_MODEL       模型名稱（預設：gemini-helium）
-//   PREVIOUS_DATA_URL  上次部署的資料網址（沿用未改動章節的題目，大幅節省費用）
-//   QUIZ_COLLECTIONS   要出題的資料庫名稱，逗號分隔（預設：教科書筆記,Guidelines）
-//   QUIZ_MAX_PAGES     單次最多新產生幾篇（預設：20；其餘沿用快取，下次繼續補齊）
-//   QUIZ_PER_PAGE      每篇產生幾題（預設：4）
-//   QUIZ_FORCE=1       忽略快取，強制重新產生
+//   GEMINI_API_KEY              Gemini API Key（必填；未設定時略過不產檔）
+//   DATA_ENCRYPTION_KEY         32-byte AES-256 金鑰的 base64 字串（有設 GEMINI_API_KEY 時必填）
+//   DATA_ENCRYPTION_KEY_VERSION 金鑰版本號 1..255（選填，預設 1）
+//   GEMINI_MODEL                模型名稱（預設：gemini-helium）
+//   PREVIOUS_DATA_URL           上次部署的加密資料網址（沿用未改動章節的密文題庫，大幅節省費用）
+//   QUIZ_COLLECTIONS            要出題的資料庫名稱，逗號分隔（預設：教科書筆記,Guidelines）
+//   QUIZ_MAX_PAGES              單次最多新產生幾篇（預設：20；其餘沿用快取，下次繼續補齊）
+//   QUIZ_PER_PAGE               每篇產生幾題（預設：4）
+//   QUIZ_FORCE=1                忽略快取，強制重新產生
 
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { GoogleGenAI } from '@google/genai';
 import { pageText } from '../src/lib/extract.js';
+import { decryptJSON, encryptJSON, importDataKey } from '../src/lib/crypto.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const OUT = path.resolve(__dirname, '../public/data');
 const API_KEY = process.env.GEMINI_API_KEY;
+const ENC_KEY_B64 = process.env.DATA_ENCRYPTION_KEY;
+const KEY_VERSION = Number(process.env.DATA_ENCRYPTION_KEY_VERSION || '1');
 const MODEL = process.env.GEMINI_MODEL || 'gemini-helium';
 const MODELS = (process.env.GEMINI_MODELS || `${MODEL},gemini-3.5-flash-lite`)
   .split(',').map((s) => s.trim()).filter(Boolean).filter((v, i, a) => a.indexOf(v) === i);
@@ -32,6 +37,14 @@ const FORCE = process.env.QUIZ_FORCE === '1' || process.env.QUIZ_FORCE === 'true
 if (!API_KEY) {
   console.log('ℹ️  未設定 GEMINI_API_KEY，略過 AI 臨床情境題產生。');
   process.exit(0);
+}
+if (!ENC_KEY_B64 || !ENC_KEY_B64.trim()) {
+  console.error('❌ 缺少 DATA_ENCRYPTION_KEY（32-byte 金鑰的 base64 字串）。絕不回退成明文輸出。');
+  process.exit(1);
+}
+if (!Number.isInteger(KEY_VERSION) || KEY_VERSION < 1 || KEY_VERSION > 255) {
+  console.error(`❌ DATA_ENCRYPTION_KEY_VERSION 無效：${process.env.DATA_ENCRYPTION_KEY_VERSION}（須為 1..255 整數）`);
+  process.exit(1);
 }
 
 const ai = new GoogleGenAI({ apiKey: API_KEY, httpOptions: { timeout: 90_000 } });
@@ -75,15 +88,19 @@ const QUIZ_SCHEMA = {
   required: ['questions'],
 };
 
-async function loadPrevBank() {
+async function loadPrevBank(cryptoKey) {
   if (FORCE) return { pages: {} };
   try {
+    let raw = null;
     if (PREV) {
-      const r = await fetch(`${PREV}/quiz-bank.json`);
-      if (r.ok) return await r.json();
+      const r = await fetch(`${PREV}/quiz-bank.enc`);
+      if (r.ok) raw = new Uint8Array(await r.arrayBuffer());
     }
-    const raw = await fs.readFile(path.join(OUT, 'quiz-bank.json'), 'utf8');
-    return JSON.parse(raw);
+    if (!raw) {
+      raw = new Uint8Array(await fs.readFile(path.join(OUT, 'quiz-bank.enc')));
+    }
+    const { data } = await decryptJSON(raw, cryptoKey);
+    return data && typeof data === 'object' ? data : { pages: {} };
   } catch {
     return { pages: {} };
   }
@@ -152,20 +169,26 @@ async function generateForPage(page, text, collTitle, modelName) {
     .filter(Boolean);
 }
 
-async function saveBank(nextPages, activeModel) {
+async function saveBank(nextPages, activeModel, cryptoKey) {
   const out = {
     updatedAt: new Date().toISOString(),
     model: activeModel,
     pages: nextPages,
   };
-  await fs.writeFile(path.join(OUT, 'quiz-bank.json'), JSON.stringify(out));
+  await fs.writeFile(
+    path.join(OUT, 'quiz-bank.enc'),
+    await encryptJSON(out, cryptoKey, { keyVersion: KEY_VERSION }),
+  );
+  // 確保不殘留舊版明文 quiz-bank.json
+  await fs.unlink(path.join(OUT, 'quiz-bank.json')).catch(() => {});
 }
 
 async function main() {
   const t0 = Date.now();
-  const index = JSON.parse(await fs.readFile(path.join(OUT, 'index.json'), 'utf8'));
+  const cryptoKey = await importDataKey(ENC_KEY_B64, { usages: ['encrypt', 'decrypt'] });
+  const { data: index } = await decryptJSON(await fs.readFile(path.join(OUT, 'index.enc')), cryptoKey);
   const collById = new Map(index.collections.map((c) => [c.id, c]));
-  const prevBank = await loadPrevBank();
+  const prevBank = await loadPrevBank(cryptoKey);
   const nextPages = { ...(prevBank.pages || {}) };
 
   // 移除已不存在的頁面
@@ -203,7 +226,7 @@ async function main() {
     }
     let text = '';
     try {
-      const content = JSON.parse(await fs.readFile(path.join(OUT, 'pages', `${p.id}.json`), 'utf8'));
+      const { data: content } = await decryptJSON(await fs.readFile(path.join(OUT, 'pages', `${p.id}.enc`)), cryptoKey);
       text = pageText(content.blocks || []);
     } catch {
       continue;
@@ -220,7 +243,7 @@ async function main() {
           nextPages[p.id] = { lastEdited: p.lastEdited, model: activeModel, questions: qs };
           generated++;
           // 每完成一篇就存檔，避免途中遇 429 或逾時白跑
-          await saveBank(nextPages, activeModel);
+          await saveBank(nextPages, activeModel, cryptoKey);
           console.log(`  ✅ ${p.title}：${qs.length} 題（${activeModel}）`);
         }
         done = true;
@@ -239,9 +262,9 @@ async function main() {
   }
 
   const activeModel = MODELS[Math.min(modelIdx, MODELS.length - 1)];
-  await saveBank(nextPages, activeModel);
+  await saveBank(nextPages, activeModel, cryptoKey);
   const totalQuestions = Object.values(nextPages).reduce((n, x) => n + (x.questions?.length || 0), 0);
-  console.log(`\n✅ AI 題庫完成：本次新增 ${generated} 篇、沿用 ${reused} 篇、待下次補齊 ${skipped} 篇、失敗 ${failed} 篇（總題數 ${totalQuestions}，耗時 ${((Date.now() - t0) / 1000).toFixed(1)}s）`);
+  console.log(`\n✅ AI 題庫完成（AES-256-GCM 加密，keyVersion=${KEY_VERSION}）：本次新增 ${generated} 篇、沿用 ${reused} 篇、待下次補齊 ${skipped} 篇、失敗 ${failed} 篇（總題數 ${totalQuestions}，耗時 ${((Date.now() - t0) / 1000).toFixed(1)}s）`);
 }
 
 main().catch((e) => {

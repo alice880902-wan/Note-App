@@ -1,62 +1,201 @@
-// 資料載入與複習進度（存在 localStorage）
+// 資料載入與複習進度（加密資料檔由 WebCrypto 解密，個人進度存於 localStorage 與 Firestore）
+import { decryptBytes, mimeFromPath } from './lib/crypto.js';
+import { clearCachedDataKey } from './lib/keyCache.js';
 
-const BASE = import.meta.env.BASE_URL || './';
+const BASE = import.meta.env?.BASE_URL || './';
 export const dataUrl = (p) => `${BASE}data/${p}`;
 export { BASE };
+
+const textDecoder = new TextDecoder();
 
 function safeSet(key, value) {
   try { localStorage.setItem(key, value); } catch { /* 略過無痕模式或空間已滿 */ }
 }
+
+let activeKey = null; // { cryptoKey, version, uid }
+let keyRefreshFn = null;
+let cacheEpoch = 0;
 
 let index = null;
 const pageCache = new Map();
 let cardsP = null;
 let searchP = null;
 let quizBankP = null;
+const imageBlobCache = new Map();
+const imagePromiseCache = new Map();
 
-async function getJSON(p) {
-  // no-cache：每次都向伺服器確認是否有新版本（離線時由 Service Worker 回傳快取）
-  const r = await fetch(dataUrl(p), { cache: 'no-cache' });
-  if (!r.ok) throw new Error(`${r.status} ${p}`);
-  return r.json();
+export function setDataKey(cryptoKey, { version = 1, uid = null } = {}) {
+  activeKey = cryptoKey ? { cryptoKey, version, uid } : null;
+}
+
+export function setKeyRefreshHandler(fn) {
+  keyRefreshFn = typeof fn === 'function' ? fn : null;
+}
+
+export function hasDataKey() {
+  return !!activeKey?.cryptoKey;
+}
+
+export async function clearDataKey() {
+  activeKey = null;
+  await clearCachedDataKey();
+}
+
+export function clearDataCaches() {
+  cacheEpoch++;
+  index = null;
+  pageCache.clear();
+  cardsP = null;
+  searchP = null;
+  quizBankP = null;
+  for (const url of imageBlobCache.values()) {
+    try { URL.revokeObjectURL(url); } catch {}
+  }
+  imageBlobCache.clear();
+  imagePromiseCache.clear();
+}
+
+async function fetchDecryptedBytes(url, label, fetchOpts = { cache: 'no-cache' }) {
+  if (!activeKey?.cryptoKey) {
+    const err = new Error('尚未取得解密金鑰');
+    err.code = 'data-key/missing';
+    throw err;
+  }
+  const r = await fetch(url, fetchOpts);
+  if (!r.ok) {
+    const err = new Error(`${r.status} ${label}`);
+    err.status = r.status;
+    throw err;
+  }
+  const buf = await r.arrayBuffer();
+  try {
+    return await decryptBytes(buf, activeKey.cryptoKey);
+  } catch (e) {
+    // 若金鑰已輪換且目前為舊快取金鑰，嘗試向 Firestore 重新取得一次金鑰再解密
+    if (keyRefreshFn) {
+      try {
+        const refreshed = await keyRefreshFn();
+        if (refreshed && activeKey?.cryptoKey) {
+          return await decryptBytes(buf, activeKey.cryptoKey);
+        }
+      } catch {}
+    }
+    const err = new Error(`解密失敗（${label}）：${e?.message || e}`);
+    err.code = 'data-key/decrypt-failed';
+    throw err;
+  }
+}
+
+async function getEncryptedJSON(p, fetchOpts = { cache: 'no-cache' }) {
+  const { plain } = await fetchDecryptedBytes(dataUrl(p), p, fetchOpts);
+  return JSON.parse(textDecoder.decode(plain));
 }
 
 export async function loadIndex() {
   if (!index) {
-    index = await getJSON('index.json');
-    index.pageById = new Map(index.pages.map((p) => [p.id, p]));
-    index.collById = new Map(index.collections.map((c) => [c.id, c]));
+    const epoch = cacheEpoch;
+    const loaded = await getEncryptedJSON('index.enc');
+    if (epoch !== cacheEpoch) throw new Error('資料快取已重設');
+    loaded.pageById = new Map(loaded.pages.map((p) => [p.id, p]));
+    loaded.collById = new Map(loaded.collections.map((c) => [c.id, c]));
+    index = loaded;
   }
   return index;
 }
 export const getIndex = () => index;
 
+/** 檢查伺服器是否有更新版本（繞過 SW 快取並以現有金鑰解密 index.enc） */
+export async function fetchLatestIndexMeta() {
+  if (!activeKey?.cryptoKey) return null;
+  const { plain } = await fetchDecryptedBytes(
+    `${dataUrl('index.enc')}?t=${Date.now()}`,
+    'index.enc',
+    { cache: 'no-store' },
+  );
+  return JSON.parse(textDecoder.decode(plain));
+}
+
 export async function loadPage(id) {
-  if (!pageCache.has(id)) pageCache.set(id, getJSON(`pages/${id}.json`).catch((e) => { pageCache.delete(id); throw e; }));
+  if (!pageCache.has(id)) {
+    const epoch = cacheEpoch;
+    const p = getEncryptedJSON(`pages/${id}.enc`).catch((e) => {
+      if (epoch === cacheEpoch) pageCache.delete(id);
+      throw e;
+    });
+    pageCache.set(id, p);
+  }
   return pageCache.get(id);
 }
 
 export function loadCards() {
-  if (!cardsP) cardsP = getJSON('cards.json').catch((e) => { cardsP = null; throw e; });
+  if (!cardsP) {
+    const epoch = cacheEpoch;
+    cardsP = getEncryptedJSON('cards.enc').catch((e) => {
+      if (epoch === cacheEpoch) cardsP = null;
+      throw e;
+    });
+  }
   return cardsP;
 }
 
 export function loadSearch() {
   if (!searchP) {
-    searchP = getJSON('search.json')
+    const epoch = cacheEpoch;
+    searchP = getEncryptedJSON('search.enc')
       .then((list) => list.map((d) => ({ ...d, lower: d.text.toLowerCase() })))
-      .catch((e) => { searchP = null; throw e; });
+      .catch((e) => {
+        if (epoch === cacheEpoch) searchP = null;
+        throw e;
+      });
   }
   return searchP;
 }
 
 export function loadQuizBank() {
   if (!quizBankP) {
-    quizBankP = getJSON('quiz-bank.json')
+    const epoch = cacheEpoch;
+    quizBankP = getEncryptedJSON('quiz-bank.enc')
       .then((d) => (d && typeof d === 'object' ? d : { pages: {} }))
-      .catch(() => ({ pages: {} }));
+      .catch(() => {
+        if (epoch === cacheEpoch) quizBankP = null;
+        return { pages: {} };
+      });
   }
   return quizBankP;
+}
+
+export function getCachedImageUrl(encPath) {
+  return imageBlobCache.get(encPath) || null;
+}
+
+/** 抓取並解密加密圖片檔，回傳對應的 Blob URL（自動快取並於登出時釋放） */
+export function loadEncryptedImage(encPath) {
+  if (!encPath) return Promise.reject(new Error('無效的圖片路徑'));
+  const cached = imageBlobCache.get(encPath);
+  if (cached) return Promise.resolve(cached);
+  if (imagePromiseCache.has(encPath)) return imagePromiseCache.get(encPath);
+
+  const epoch = cacheEpoch;
+  const rel = encPath.startsWith('data/') ? encPath.slice(5) : encPath;
+  const url = dataUrl(rel);
+  const p = fetchDecryptedBytes(url, rel, { cache: 'default' })
+    .then(({ plain }) => {
+      const blob = new Blob([plain], { type: mimeFromPath(encPath) });
+      const objUrl = URL.createObjectURL(blob);
+      if (epoch !== cacheEpoch) {
+        URL.revokeObjectURL(objUrl);
+        throw new Error('圖片載入已取消');
+      }
+      imageBlobCache.set(encPath, objUrl);
+      imagePromiseCache.delete(encPath);
+      return objUrl;
+    })
+    .catch((e) => {
+      if (epoch === cacheEpoch) imagePromiseCache.delete(encPath);
+      throw e;
+    });
+  imagePromiseCache.set(encPath, p);
+  return p;
 }
 
 // ---------- 雲端同步 hook ----------

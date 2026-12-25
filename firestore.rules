@@ -21,6 +21,11 @@ service cloud.firestore {
       return isAuthorized() && request.auth.uid == userId;
     }
 
+    match /appConfig/dataKey {
+      allow read: if isAuthorized();
+      allow write: if false;
+    }
+
     match /users/{userId}/sync/{docId} {
       allow read, write: if isOwner(userId)
         && docId in ['srs', 'reads', 'prefs', 'quiz', 'notes'];

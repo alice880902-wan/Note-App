@@ -1,7 +1,7 @@
 // Firebase Auth（Google 登入）＋ Firestore 跨裝置同步（閱讀紀錄與閃卡進度）
 import { initializeApp } from 'firebase/app';
 import { getAuth, GoogleAuthProvider, onAuthStateChanged, signInWithPopup, signOut } from 'firebase/auth';
-import { doc, getFirestore, onSnapshot, setDoc } from 'firebase/firestore';
+import { doc, getDoc, getFirestore, onSnapshot, setDoc } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
 
 const app = initializeApp(firebaseConfig);
@@ -29,6 +29,33 @@ export async function signInGoogle() {
 
 export async function signOutGoogle() {
   return signOut(auth);
+}
+
+/** 讀取筆記解密金鑰文件（僅 Firestore 規則白名單帳號可讀，寫入一律禁止） */
+export async function fetchDataKeyDoc() {
+  const ref = doc(db, 'appConfig', 'dataKey');
+  try {
+    const snap = await getDoc(ref);
+    if (!snap.exists()) {
+      const err = new Error('Firestore 尚未建立 appConfig/dataKey 金鑰文件');
+      err.code = 'data-key/not-found';
+      throw err;
+    }
+    const data = snap.data() || {};
+    if (typeof data.key !== 'string' || !data.key.trim()) {
+      const err = new Error('appConfig/dataKey 缺少有效的 key 欄位');
+      err.code = 'data-key/invalid';
+      throw err;
+    }
+    const ver = Number(data.version);
+    const version = Number.isInteger(ver) && ver >= 1 && ver <= 255 ? ver : 1;
+    return { key: data.key.trim(), version };
+  } catch (err) {
+    if (!String(err?.code || '').startsWith('data-key/')) {
+      reportError('getDoc', ref.path, err);
+    }
+    throw err;
+  }
 }
 
 /** 監聽雲端閃卡進度、閱讀紀錄、錯題紀錄與書籤筆記 */
